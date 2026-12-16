@@ -65,30 +65,29 @@ client.once('ready', () => {
     console.log(`✅ Bot đã sẵn sàng! Đã đăng nhập với tên: ${client.user.tag}`);
     console.log(`✅ Bot đang hoạt động trên ${client.guilds.cache.size} server(s)`);
 });
+
 // ============ NHẮC BẬT MIC KHI VÀO VOICE ============
 const voiceNotifyCooldown = new Map(); // Tránh spam mỗi user
+const VOICE_COOLDOWN_MS = 5_000; // 5 giây (giảm từ 60s để bắt cả lúc out/in nhanh)
 
 client.on('voiceStateUpdate', async (oldState, newState) => {
     try {
         const member = newState.member;
 
-        // 1. Bỏ qua bot (kể cả chính bot khi join để phát nhạc)
+        // 1. Bỏ qua bot
         if (!member || member.user.bot) return;
 
-        // 2. Chỉ trigger khi MỚI vào kênh voice (trước đó không ở kênh nào)
-        const isNewJoin = oldState.channelId === null && newState.channelId !== null;
-        if (!isNewJoin) return;
+        const changedChannel = oldState.channelId !== newState.channelId;
+        const joinedOrMoved = changedChannel && newState.channelId !== null;
+        if (!joinedOrMoved) return;
 
-        // 3. Chỉ trigger khi mic đang tắt
         if (!newState.selfMute) return;
 
-        // 4. Cooldown 60 giây/user để tránh spam
         const now = Date.now();
         const lastNotify = voiceNotifyCooldown.get(member.id) || 0;
-        if (now - lastNotify < 60_000) return;
+        if (now - lastNotify < VOICE_COOLDOWN_MS) return;
         voiceNotifyCooldown.set(member.id, now);
 
-        // 5. Tìm kênh văn bản để gửi thông báo
         const notifyChannel = newState.guild.channels.cache.get(VOICE_NOTIFY_CHANNEL_ID);
         if (!notifyChannel) {
             console.warn(`⚠️ Không tìm thấy kênh thông báo ID: ${VOICE_NOTIFY_CHANNEL_ID}`);
@@ -97,15 +96,16 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
 
         // 6. Gửi tin nhắn nhắc nhở (tag user)
         await notifyChannel.send({
-            content: `thằng cu ${member}  vào kênh **${newState.channel.name}** mà đéo bật mic ,bị câm à`
+            content: `thằng cu ${member} vào kênh **${newState.channel.name}** mà đéo bật mic, bị câm à`
         });
 
-        console.log(`📢 thằng cu ${member.user.tag} bật mic tại kênh "${newState.channel.name}" nhanh lên`);
+        console.log(`📢 Đã nhắc ${member.user.tag} bật mic tại kênh "${newState.channel.name}"`);
 
     } catch (error) {
         console.error('❌ Lỗi voiceStateUpdate:', error);
     }
 });
+
 // ============ XỬ LÝ REACTION ĐIỀU KHIỂN ============
 // Xử lý Select Menu
 client.on('interactionCreate', async (interaction) => {
