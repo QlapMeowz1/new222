@@ -28,11 +28,15 @@ if (!fs.existsSync(DATA_PATH)) {
 }
 
 // Cấu hình play-dl
-play.setToken({
-    soundcloud: {
-        client_id: SOUNDCLOUD_CLIENT_ID
+(async () => {
+    try {
+        const id = SOUNDCLOUD_CLIENT_ID || await play.getFreeClientID();
+        play.setToken({ soundcloud: { client_id: id } });
+        console.log('✅ Đã set SoundCloud client_id');
+    } catch (e) {
+        console.error('❌ Không lấy được SoundCloud client_id:', e.message);
     }
-});
+})();
 
 const client = new Client({
     intents: [
