@@ -1,17 +1,42 @@
 require('dotenv').config();
-const { Client, GatewayIntentBits, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder } = require('discord.js');
-const { joinVoiceChannel, createAudioPlayer, createAudioResource, AudioPlayerStatus } = require('@discordjs/voice');
+const {
+    Client,
+    GatewayIntentBits,
+    EmbedBuilder,
+    ActionRowBuilder,
+    ButtonBuilder,
+    ButtonStyle,
+    StringSelectMenuBuilder,
+    PermissionFlagsBits,
+} = require('discord.js');
+const {
+    joinVoiceChannel,
+    createAudioPlayer,
+    createAudioResource,
+    AudioPlayerStatus,
+    StreamType,
+    VoiceConnectionStatus,
+    entersState,
+    NoSubscriberBehavior,
+} = require('@discordjs/voice');
 const play = require('play-dl');
 const fs = require('fs');
 const path = require('path');
 const express = require('express');
+const { spawn } = require('child_process');
 const scdl = require('soundcloud-downloader').default;
 
 // ============ FFMPEG STATIC (CHO RENDER) ============
+let resolvedFfmpegPath = 'ffmpeg';
 try {
     const ffmpegPath = require('ffmpeg-static');
     if (ffmpegPath) {
+        resolvedFfmpegPath = ffmpegPath;
         process.env.FFMPEG_PATH = ffmpegPath;
+        const ffmpegDir = path.dirname(ffmpegPath);
+        if (!process.env.PATH?.includes(ffmpegDir)) {
+            process.env.PATH = `${ffmpegDir}${path.delimiter}${process.env.PATH || ''}`;
+        }
         console.log('✅ Đã set FFMPEG_PATH:', ffmpegPath);
     }
 } catch (e) {
@@ -19,67 +44,103 @@ try {
 }
 // ===================================================
 
+const queues = new Map();
+const history = new Map();
+
 // ============ WEB SERVER (CHO RENDER + UPTIMEROBOT) ============
 const app = express();
 
 app.get('/', (req, res) => res.send('Bot is alive'));
-app.get('/health', (req, res) => res.status(200).send('OK'));
+app.get('/health', (req, res) => {
+    res.status(200).json({
+        status: 'ok',
+        uptime: Math.floor(process.uptime()),
+        activeQueues: queues.size,
+    });
+});
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`🌐 Web server chạy ở port ${PORT}`));
+const server = app.listen(PORT, () => console.log(`🌐 Web server chạy ở port ${PORT}`));
 // ============================================================
 
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 const SOUNDCLOUD_CLIENT_ID = process.env.SOUNDCLOUD_CLIENT_ID;
 const PREFIX = '!';
 const DJ_ROLE_NAME = 'DJ';
-const DATA_PATH = './data';
+const DATA_PATH = path.resolve('./data');
 const VOICE_NOTIFY_CHANNEL_ID = process.env.VOICE_NOTIFY_CHANNEL_ID;
+const IDLE_DISCONNECT_MS = 60_000;
+const MAX_CONSECUTIVE_ERRORS = 5;
+const VOICE_COOLDOWN_MS = 5_000;
+const HISTORY_LIMIT = 100;
+
+if (!DISCORD_TOKEN) {
+    console.error('❌ Thiếu DISCORD_TOKEN trong biến môi trường!');
+    process.exit(1);
+}
 
 // Tạo thư mục data nếu chưa có
 if (!fs.existsSync(DATA_PATH)) {
-    fs.mkdirSync(DATA_PATH);
+    fs.mkdirSync(DATA_PATH, { recursive: true });
 }
 
-// ============ SOUNDCLOUD CLIENT ID ============
-let SC_CLIENT_ID = SOUNDCLOUD_CLIENT_ID;
+// ============ SOUNDCLOUD CLIENT ID (CÓ LOCK CHỐNG RACE CONDITION) ============
+let SC_CLIENT_ID = SOUNDCLOUD_CLIENT_ID || null;
+let lastClientIdRefresh = 0;
+let refreshPromise = null;
+const CLIENT_ID_REFRESH_COOLDOWN_MS = 30_000;
 
-async function refreshSoundCloudClientId() {
-    try {
-        const freeId = await play.getFreeClientID();
-        if (freeId && freeId.length >= 20) {
-            SC_CLIENT_ID = freeId;
-            play.setToken({ soundcloud: { client_id: freeId } });
-            console.log('🔄 Đã làm mới SoundCloud client_id:', freeId);
-            return freeId;
+async function refreshSoundCloudClientId(force = false) {
+    const now = Date.now();
+    if (!force && SC_CLIENT_ID && now - lastClientIdRefresh < CLIENT_ID_REFRESH_COOLDOWN_MS) {
+        return SC_CLIENT_ID;
+    }
+    if (refreshPromise) return refreshPromise;
+
+    refreshPromise = (async () => {
+        try {
+            const freeId = await play.getFreeClientID();
+            if (freeId && freeId.length >= 20) {
+                SC_CLIENT_ID = freeId;
+                lastClientIdRefresh = Date.now();
+                await play.setToken({ soundcloud: { client_id: freeId } });
+                console.log('🔄 Đã làm mới SoundCloud client_id');
+                return freeId;
+            }
+        } catch (e) {
+            console.error('❌ Lỗi lấy SoundCloud client_id mới:', e.message);
         }
-    } catch (e) {
-        console.error('❌ Lỗi lấy SoundCloud client_id mới:', e.message);
+
+        if (SOUNDCLOUD_CLIENT_ID && SOUNDCLOUD_CLIENT_ID.length >= 20) {
+            SC_CLIENT_ID = SOUNDCLOUD_CLIENT_ID;
+            lastClientIdRefresh = Date.now();
+            await play.setToken({ soundcloud: { client_id: SOUNDCLOUD_CLIENT_ID } });
+            console.warn('⚠️ Dùng tạm SOUNDCLOUD_CLIENT_ID từ env.');
+            return SC_CLIENT_ID;
+        }
+        return null;
+    })();
+
+    try {
+        return await refreshPromise;
+    } finally {
+        refreshPromise = null;
     }
-    if (SOUNDCLOUD_CLIENT_ID) {
-        SC_CLIENT_ID = SOUNDCLOUD_CLIENT_ID;
-        play.setToken({ soundcloud: { client_id: SOUNDCLOUD_CLIENT_ID } });
-    }
-    return SC_CLIENT_ID;
 }
 
-(async () => {
-    try {
-        // Ưu tiên lấy client_id free mới để tránh token env cũ hết hạn
-        const freeId = await play.getFreeClientID().catch(() => null);
-        const id = (freeId && freeId.length >= 20) ? freeId : SOUNDCLOUD_CLIENT_ID;
-        if (id) {
-            SC_CLIENT_ID = id;
-            play.setToken({ soundcloud: { client_id: id } });
-            console.log('✅ Đã set SoundCloud client_id:', id);
-        } else {
-            console.warn('⚠️ Chưa có SoundCloud client_id');
-        }
-    } catch (e) {
-        console.error('❌ Không lấy được SoundCloud client_id:', e.message);
-    }
-})();
-// ==============================================
+function isLikelyClientIdError(err) {
+    const msg = (err?.message || '').toLowerCase();
+    return (
+        err?.statusCode === 401 ||
+        err?.statusCode === 403 ||
+        msg.includes('401') ||
+        msg.includes('403') ||
+        msg.includes('client_id') ||
+        msg.includes('unauthorized') ||
+        msg.includes('forbidden')
+    );
+}
+// =========================================================================
 
 const client = new Client({
     intents: [
@@ -88,23 +149,21 @@ const client = new Client({
         GatewayIntentBits.MessageContent,
         GatewayIntentBits.GuildVoiceStates,
         GatewayIntentBits.GuildMessageReactions,
-    ]
+    ],
 });
 
-const queues = new Map();
-const history = new Map();
 
 // Audio Filters
 const filters = {
-    'bassboost': 'bass=g=10',
-    'nightcore': 'atempo=1.3,asetrate=48000*1.25',
-    'vaporwave': 'atempo=0.8',
+    bassboost: 'bass=g=10',
+    nightcore: 'atempo=1.3,asetrate=48000*1.25,aresample=48000',
+    vaporwave: 'atempo=0.8',
     '8d': 'apulsator=hz=0.08',
-    'echo': 'aecho=0.8:0.9:1000:0.3',
-    'karaoke': 'stereotools=mlev=0.1',
-    'chipmunk': 'atempo=2,asetrate=48000*1.5',
-    'slow': 'atempo=0.5',
-    'normal': ''
+    echo: 'aecho=0.8:0.9:1000:0.3',
+    karaoke: 'stereotools=mlev=0.1',
+    chipmunk: 'atempo=2,asetrate=48000*1.5,aresample=48000',
+    slow: 'atempo=0.5',
+    normal: '',
 };
 
 // ============ BOT READY ============
@@ -113,20 +172,45 @@ client.once('ready', () => {
     console.log(`✅ Bot đang hoạt động trên ${client.guilds.cache.size} server(s)`);
 });
 
-// ============ NHẮC BẬT MIC KHI VÀO VOICE ============
+// ============ NHẮC BẬT MIC KHI VÀO VOICE (CÓ DỌN COOLDOWN CHỐNG LEAK) ============
 const voiceNotifyCooldown = new Map();
-const VOICE_COOLDOWN_MS = 5_000;
+
+const cooldownCleanupInterval = setInterval(() => {
+    const cutoff = Date.now() - VOICE_COOLDOWN_MS * 2;
+    for (const [userId, ts] of voiceNotifyCooldown.entries()) {
+        if (ts < cutoff) voiceNotifyCooldown.delete(userId);
+    }
+}, 10 * 60_000);
+cooldownCleanupInterval.unref();
 
 client.on('voiceStateUpdate', async (oldState, newState) => {
     try {
+        // Xử lý khi bot bị kick/disconnect hoặc bị admin kéo sang kênh voice khác
+        if (oldState.id === client.user?.id && oldState.channelId !== newState.channelId) {
+            const guildId = oldState.guild.id;
+            if (!newState.channelId) {
+                if (queues.has(guildId)) {
+                    console.log(`🔌 Bot đã bị ngắt kết nối khỏi voice ở guild ${guildId}, dọn queue.`);
+                    cleanupQueue(guildId);
+                }
+                return;
+            }
+            const q = queues.get(guildId);
+            if (q && newState.channel) {
+                q.voiceChannel = newState.channel;
+                console.log(`🔀 Bot được kéo sang kênh "${newState.channel.name}" ở guild ${guildId}`);
+            }
+            return;
+        }
+
         const member = newState.member;
         if (!member || member.user.bot) return;
 
         const changedChannel = oldState.channelId !== newState.channelId;
         const joinedOrMoved = changedChannel && newState.channelId !== null;
-        if (!joinedOrMoved) return;
+        if (!joinedOrMoved || !newState.selfMute) return;
 
-        if (!newState.selfMute) return;
+        if (!VOICE_NOTIFY_CHANNEL_ID) return;
 
         const now = Date.now();
         const lastNotify = voiceNotifyCooldown.get(member.id) || 0;
@@ -134,196 +218,295 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
         voiceNotifyCooldown.set(member.id, now);
 
         const notifyChannel = newState.guild.channels.cache.get(VOICE_NOTIFY_CHANNEL_ID);
-        if (!notifyChannel) {
-            console.warn(`⚠️ Không tìm thấy kênh thông báo ID: ${VOICE_NOTIFY_CHANNEL_ID}`);
-            return;
-        }
+        if (!notifyChannel || !notifyChannel.isTextBased()) return;
 
         await notifyChannel.send({
-            content: `thằng cu ${member} vào kênh **${newState.channel.name}** mà đéo bật mic, bị câm à`
+            content: `thằng cu ${member} vào kênh **${newState.channel.name}** mà đéo bật mic, bị câm à`,
         });
 
         console.log(`📢 Đã nhắc ${member.user.tag} bật mic tại kênh "${newState.channel.name}"`);
-
     } catch (error) {
-        console.error('❌ Lỗi voiceStateUpdate:', error);
+        console.error('❌ Lỗi voiceStateUpdate:', error.message);
     }
 });
 
 // ============ XỬ LÝ INTERACTION ĐIỀU KHIỂN ============
 client.on('interactionCreate', async (interaction) => {
-    if (interaction.isStringSelectMenu()) {
-        return;
-    }
-
     if (!interaction.isButton()) return;
 
     const { customId, guildId, member } = interaction;
-    const serverQueue = queues.get(guildId);
+    const controlButtons = new Set([
+        'pause_btn',
+        'resume_btn',
+        'skip_btn',
+        'stop_btn',
+        'loop_btn',
+        'shuffle_btn',
+        'queue_btn',
+        'np_btn',
+    ]);
+    if (!controlButtons.has(customId)) return;
 
-    if (!serverQueue) {
-        return interaction.reply({ content: '❌ Không có nhạc đang phát!', ephemeral: true });
-    }
-
-    if (!member.roles.cache.some(r => r.name === DJ_ROLE_NAME) && !member.permissions.has('ManageChannels')) {
-        return interaction.reply({ content: '❌ Bạn cần role DJ!', ephemeral: true });
-    }
-
-    switch (customId) {
-        case 'pause_btn':
-            serverQueue.player.pause();
-            await interaction.reply({ content: '⏸️ Đã tạm dừng!', ephemeral: true });
-            break;
-        case 'resume_btn':
-            serverQueue.player.unpause();
-            await interaction.reply({ content: '▶️ Đã tiếp tục!', ephemeral: true });
-            break;
-        case 'skip_btn':
-            serverQueue.player.stop();
-            await interaction.reply({ content: '⏭️ Đã skip!', ephemeral: true });
-            break;
-        case 'stop_btn':
-            serverQueue.songs = [];
-            serverQueue.player.stop();
-            serverQueue.connection.destroy();
-            queues.delete(guildId);
-            await interaction.reply({ content: '⏹️ Đã dừng!', ephemeral: true });
-            break;
-        case 'loop_btn':
-            serverQueue.loop = !serverQueue.loop;
-            await interaction.reply({ content: `🔁 Loop: ${serverQueue.loop ? 'BẬT' : 'TẮT'}`, ephemeral: true });
-            break;
-        case 'shuffle_btn': {
-            const current = serverQueue.songs.shift();
-            for (let i = serverQueue.songs.length - 1; i > 0; i--) {
-                const j = Math.floor(Math.random() * (i + 1));
-                [serverQueue.songs[i], serverQueue.songs[j]] = [serverQueue.songs[j], serverQueue.songs[i]];
-            }
-            serverQueue.songs.unshift(current);
-            await interaction.reply({ content: '🔀 Đã trộn danh sách!', ephemeral: true });
-            break;
+    try {
+        const serverQueue = queues.get(guildId);
+        if (!serverQueue) {
+            return await interaction.reply({ content: '❌ Không có nhạc đang phát!', ephemeral: true });
         }
-        case 'queue_btn': {
-            const queueEmbed = createQueueEmbed(serverQueue);
-            await interaction.reply({ embeds: [queueEmbed], ephemeral: true });
-            break;
+
+        if (!hasDJMemberPermission(member)) {
+            return await interaction.reply({ content: '❌ Bạn cần role DJ hoặc quyền Quản lý kênh!', ephemeral: true });
         }
-        case 'np_btn': {
-            const npEmbed = createNPEmbed(serverQueue);
-            await interaction.reply({ embeds: [npEmbed], ephemeral: true });
-            break;
+
+        switch (customId) {
+            case 'pause_btn':
+                if (!serverQueue.player) {
+                    return await interaction.reply({ content: '❌ Không có bài nào đang phát!', ephemeral: true });
+                }
+                if (serverQueue.player.state.status === AudioPlayerStatus.Paused) {
+                    return await interaction.reply({ content: '⏸️ Đã tạm dừng rồi!', ephemeral: true });
+                }
+                serverQueue.player.pause();
+                await interaction.reply({ content: '⏸️ Đã tạm dừng!', ephemeral: true });
+                break;
+
+            case 'resume_btn':
+                if (!serverQueue.player) {
+                    return await interaction.reply({ content: '❌ Không có bài nào đang phát!', ephemeral: true });
+                }
+                if (serverQueue.player.state.status !== AudioPlayerStatus.Paused) {
+                    return await interaction.reply({ content: '▶️ Nhạc đang phát rồi!', ephemeral: true });
+                }
+                serverQueue.player.unpause();
+                await interaction.reply({ content: '▶️ Đã tiếp tục!', ephemeral: true });
+                break;
+
+            case 'skip_btn':
+                if (!serverQueue.player || serverQueue.songs.length === 0) {
+                    return await interaction.reply({ content: '❌ Không có bài nào để skip!', ephemeral: true });
+                }
+                serverQueue.skipOnce = true;
+                serverQueue.player.stop(true);
+                await interaction.reply({ content: '⏭️ Đã skip!', ephemeral: true });
+                break;
+
+            case 'stop_btn':
+                cleanupQueue(guildId);
+                await interaction.reply({ content: '⏹️ Đã dừng!', ephemeral: true });
+                break;
+
+            case 'loop_btn':
+                serverQueue.loop = !serverQueue.loop;
+                await interaction.reply({ content: `🔁 Loop: ${serverQueue.loop ? 'BẬT' : 'TẮT'}`, ephemeral: true });
+                break;
+
+            case 'shuffle_btn':
+                if (serverQueue.songs.length < 3) {
+                    return await interaction.reply({ content: '❌ Cần ít nhất 3 bài (gồm bài đang phát) để trộn!', ephemeral: true });
+                }
+                shuffleUpcomingSongs(serverQueue);
+                await interaction.reply({ content: '🔀 Đã trộn danh sách!', ephemeral: true });
+                break;
+
+            case 'queue_btn':
+                await interaction.reply({ embeds: [createQueueEmbed(serverQueue)], ephemeral: true });
+                break;
+
+            case 'np_btn':
+                if (serverQueue.songs.length === 0) {
+                    return await interaction.reply({ content: '❌ Không có bài nào đang phát!', ephemeral: true });
+                }
+                await interaction.reply({ embeds: [createNPEmbed(serverQueue)], ephemeral: true });
+                break;
+        }
+    } catch (error) {
+        console.error('❌ Lỗi interactionCreate:', error.message);
+        if (!interaction.replied && !interaction.deferred) {
+            await interaction.reply({ content: '❌ Có lỗi xảy ra khi xử lý nút bấm!', ephemeral: true }).catch(() => {});
         }
     }
 });
 
 // ============ XỬ LÝ TIN NHẮN ============
+const DJ_COMMANDS = new Set([
+    'play', 'p',
+    'skip', 's',
+    'stop',
+    'pause',
+    'resume',
+    'volume', 'vol',
+    'shuffle',
+    'remove',
+    'loop',
+    'filter',
+    'autoplay',
+    'load',
+]);
+
 client.on('messageCreate', async (message) => {
-    if (message.author.bot || !message.content.startsWith(PREFIX)) return;
+    if (message.author.bot || !message.guild || !message.member) return;
+    if (!message.content.startsWith(PREFIX)) return;
 
     const args = message.content.slice(PREFIX.length).trim().split(/ +/);
-    const command = args.shift().toLowerCase();
+    const command = args.shift()?.toLowerCase();
+    if (!command) return;
 
-    const djCommands = ['play', 'skip', 'stop', 'pause', 'resume', 'volume', 'shuffle', 'remove', 'loop', 'filter'];
-    if (djCommands.includes(command)) {
-        if (!hasDJPermission(message)) {
-            return message.reply('❌ Bạn cần role **DJ** hoặc quyền **Quản lý kênh** để dùng lệnh này!');
+    if (DJ_COMMANDS.has(command) && !hasDJPermission(message)) {
+        return message.reply('❌ Bạn cần role **DJ** hoặc quyền **Quản lý kênh** để dùng lệnh này!').catch(() => {});
+    }
+
+    try {
+        switch (command) {
+            case 'play':
+            case 'p': {
+                const query = args.join(' ');
+                if (!query) return message.reply('❌ Vui lòng nhập tên bài hát hoặc link SoundCloud!');
+                await playHandler(message, query);
+                break;
+            }
+            case 'search': {
+                const query = args.join(' ');
+                if (!query) return message.reply('❌ Vui lòng nhập từ khóa tìm kiếm!');
+                await searchHandler(message, query);
+                break;
+            }
+            case 'queue':
+            case 'q':
+                await queueHandler(message);
+                break;
+            case 'np':
+            case 'nowplaying':
+                await npHandler(message);
+                break;
+            case 'pause':
+                await pauseHandler(message);
+                break;
+            case 'resume':
+                await resumeHandler(message);
+                break;
+            case 'skip':
+            case 's':
+                await skipHandler(message);
+                break;
+            case 'remove':
+                await removeHandler(message, args[0]);
+                break;
+            case 'shuffle':
+                await shuffleHandler(message);
+                break;
+            case 'loop':
+                await loopHandler(message);
+                break;
+            case 'volume':
+            case 'vol':
+                await volumeHandler(message, args[0]);
+                break;
+            case 'stop':
+                await stopHandler(message);
+                break;
+            case 'filter':
+                await filterHandler(message, args);
+                break;
+            case 'save':
+                await saveQueueHandler(message, args[0]);
+                break;
+            case 'load':
+                await loadQueueHandler(message, args[0]);
+                break;
+            case 'saved':
+                await listSavedHandler(message);
+                break;
+            case 'history':
+                await historyHandler(message);
+                break;
+            case 'autoplay':
+                await autoplayHandler(message);
+                break;
+            case 'panel':
+                await panelHandler(message);
+                break;
+            case 'stats':
+                await statsHandler(message);
+                break;
+            case 'help':
+                await helpHandler(message);
+                break;
         }
-    }
-
-    if (command === 'play' || command === 'p') {
-        const query = args.join(' ');
-        if (!query) return message.reply('❌ Vui lòng nhập tên bài hát hoặc link SoundCloud!');
-        await playHandler(message, query);
-    }
-    else if (command === 'search') {
-        const query = args.join(' ');
-        if (!query) return message.reply('❌ Vui lòng nhập từ khóa tìm kiếm!');
-        await searchHandler(message, query);
-    }
-    else if (command === 'queue' || command === 'q') {
-        await queueHandler(message);
-    }
-    else if (command === 'np' || command === 'nowplaying') {
-        await npHandler(message);
-    }
-    else if (command === 'pause') {
-        await pauseHandler(message);
-    }
-    else if (command === 'resume') {
-        await resumeHandler(message);
-    }
-    else if (command === 'skip' || command === 's') {
-        await skipHandler(message);
-    }
-    else if (command === 'remove') {
-        await removeHandler(message, args[0]);
-    }
-    else if (command === 'shuffle') {
-        await shuffleHandler(message);
-    }
-    else if (command === 'loop') {
-        await loopHandler(message);
-    }
-    else if (command === 'volume' || command === 'vol') {
-        await volumeHandler(message, args[0]);
-    }
-    else if (command === 'stop') {
-        await stopHandler(message);
-    }
-    else if (command === 'filter') {
-        await filterHandler(message, args);
-    }
-    else if (command === 'save') {
-        await saveQueueHandler(message, args[0]);
-    }
-    else if (command === 'load') {
-        await loadQueueHandler(message, args[0]);
-    }
-    else if (command === 'saved') {
-        await listSavedHandler(message);
-    }
-    else if (command === 'history') {
-        await historyHandler(message);
-    }
-    else if (command === 'autoplay') {
-        await autoplayHandler(message);
-    }
-    else if (command === 'panel') {
-        await panelHandler(message);
-    }
-    else if (command === 'stats') {
-        await statsHandler(message);
-    }
-    else if (command === 'help') {
-        await helpHandler(message);
+    } catch (error) {
+        console.error(`❌ Lỗi lệnh !${command}:`, error);
+        await message.reply(`❌ Có lỗi xảy ra: ${error.message}`).catch(() => {});
     }
 });
 
 // ============ CÁC HÀM HANDLER ============
 
-async function playHandler(message, query) {
-    const voiceChannel = message.member?.voice.channel;
-    if (!voiceChannel) return message.reply('❌ Bạn phải ở trong kênh thoại!');
+async function ensureSoundCloudReady() {
+    if (!SC_CLIENT_ID) {
+        await refreshSoundCloudClientId(true);
+    }
+}
+
+async function ensureVoicePermissions(message) {
+    const voiceChannel = message.member?.voice?.channel;
+    if (!voiceChannel) {
+        await message.reply('❌ Bạn phải ở trong kênh thoại!');
+        return null;
+    }
 
     const permissions = voiceChannel.permissionsFor(message.client.user);
-    if (!permissions.has('Connect') || !permissions.has('Speak')) {
-        return message.reply('❌ Bot cần quyền Kết nối và Nói!');
+    if (
+        !permissions?.has(PermissionFlagsBits.Connect) ||
+        !permissions?.has(PermissionFlagsBits.Speak)
+    ) {
+        await message.reply('❌ Bot cần quyền **Kết nối** và **Nói** trong kênh thoại!');
+        return null;
     }
+
+    return voiceChannel;
+}
+
+async function startOrAppendTrack(message, voiceChannel, songInfo) {
+    const serverQueue = getOrCreateQueue(message, voiceChannel);
+    clearIdleTimer(serverQueue);
+    serverQueue.textChannel = message.channel;
+    serverQueue.voiceChannel = voiceChannel;
+    serverQueue.songs.push(songInfo);
+
+    const position = serverQueue.songs.length;
+    if (!serverQueue.connection || serverQueue.connection.state.status === VoiceConnectionStatus.Destroyed) {
+        await joinAndPlay(message, voiceChannel);
+    } else if (!serverQueue.isPlaying && !serverQueue.isLoading && serverQueue.songs.length === 1) {
+        playSong(message.guild.id);
+    }
+    return { serverQueue, position };
+}
+
+async function playHandler(message, query) {
+    const voiceChannel = await ensureVoicePermissions(message);
+    if (!voiceChannel) return;
+
+    await ensureSoundCloudReady();
 
     try {
         // Playlist
-        if (query.includes('/sets/')) {
+        if (isSoundCloudWebUrl(query) && query.includes('/sets/')) {
             const loadingMsg = await message.reply('🔄 Đang tải playlist...');
             const playlist = await play.soundcloud(query);
             const tracks = await playlist.all_tracks();
 
-            const serverQueue = getOrCreateQueue(message);
-            tracks.forEach(track => serverQueue.songs.push(track));
+            if (!tracks || tracks.length === 0) {
+                return loadingMsg.edit('❌ Playlist trống hoặc không thể tải!');
+            }
+
+            const serverQueue = getOrCreateQueue(message, voiceChannel);
+            clearIdleTimer(serverQueue);
+            serverQueue.textChannel = message.channel;
+            serverQueue.voiceChannel = voiceChannel;
+            tracks.forEach((track) => serverQueue.songs.push(track));
 
             const embed = new EmbedBuilder()
                 .setColor('#00FF00')
                 .setTitle('📋 Playlist đã thêm')
-                .setDescription(`**${playlist.name}**`)
+                .setDescription(`**${(playlist.name || 'SoundCloud Playlist').slice(0, 200)}**`)
                 .addFields(
                     { name: '📊 Số bài', value: `${tracks.length}`, inline: true },
                     { name: '📌 Vị trí cuối', value: `#${serverQueue.songs.length}`, inline: true }
@@ -331,18 +514,22 @@ async function playHandler(message, query) {
 
             await loadingMsg.edit({ content: null, embeds: [embed] });
 
-            if (!serverQueue.connection) {
-                joinAndPlay(message, voiceChannel);
+            if (!serverQueue.connection || serverQueue.connection.state.status === VoiceConnectionStatus.Destroyed) {
+                await joinAndPlay(message, voiceChannel);
+            } else if (!serverQueue.isPlaying && !serverQueue.isLoading) {
+                playSong(message.guild.id);
             }
             return;
         }
 
         // Link SoundCloud trực tiếp
-        if (query.startsWith('https://soundcloud.com/') && !query.includes('/sets/')) {
+        if (isSoundCloudWebUrl(query) && !query.includes('/sets/')) {
             const songInfo = await play.soundcloud(query);
-            const serverQueue = getOrCreateQueue(message);
-            serverQueue.songs.push(songInfo);
-            addToHistory(message.guild.id, songInfo);
+            if (!songInfo) {
+                return message.reply('❌ Không lấy được thông tin bài hát từ link này!');
+            }
+
+            const { position } = await startOrAppendTrack(message, voiceChannel, songInfo);
 
             const embed = new EmbedBuilder()
                 .setColor('#00FF00')
@@ -351,212 +538,131 @@ async function playHandler(message, query) {
                 .addFields(
                     { name: '👤 Nghệ sĩ', value: songInfo.user?.name || 'Unknown', inline: true },
                     { name: '⏱️ Thời lượng', value: songInfo.durationRaw || 'N/A', inline: true },
-                    { name: '📊 Vị trí', value: `#${serverQueue.songs.length}`, inline: true }
-                );
-
-            message.reply({ embeds: [embed] });
-
-            if (!serverQueue.connection) {
-                joinAndPlay(message, voiceChannel);
-            }
-            return;
-        }
-
-        // Tìm kiếm
-        const searchResults = await play.search(query, {
-            source: { soundcloud: "tracks" },
-            limit: 10
-        });
-
-        if (!searchResults || searchResults.length === 0) {
-            return message.reply('❌ Không tìm thấy bài hát nào!');
-        }
-
-        const selectMenu = new StringSelectMenuBuilder()
-            .setCustomId(`select_song_${message.author.id}`)
-            .setPlaceholder('🎵 Chọn bài hát muốn phát...')
-            .addOptions(
-                searchResults.map((track, index) => ({
-                    label: track.name.substring(0, 100),
-                    description: `👤 ${track.user?.name || 'Unknown'} | ⏱️ ${track.durationRaw || 'N/A'}`.substring(0, 100),
-                    value: `track_${index}`,
-                    emoji: index === 0 ? '🎵' : '🎶'
-                }))
-            );
-
-        const row = new ActionRowBuilder().addComponents(selectMenu);
-
-        const embed = new EmbedBuilder()
-            .setColor('#FF7700')
-            .setTitle(`🔍 Kết quả tìm kiếm cho: "${query}"`)
-            .setDescription('👇 **Chọn bài hát từ menu bên dưới** (Hết hạn sau 60 giây)')
-            .addFields(
-                searchResults.map((track, index) => ({
-                    name: `${index + 1}. ${track.name}`,
-                    value: `👤 ${track.user?.name || 'Unknown'} | ⏱️ ${track.durationRaw || 'N/A'}`,
-                    inline: false
-                }))
-            )
-            .setFooter({ text: `Tìm thấy ${searchResults.length} kết quả | Menu sẽ tự hủy sau 60s` });
-
-        const response = await message.reply({
-            embeds: [embed],
-            components: [row]
-        });
-
-        const filter = i => i.customId === `select_song_${message.author.id}` && i.user.id === message.author.id;
-
-        try {
-            const interaction = await response.awaitMessageComponent({ filter, time: 60000 });
-
-            const selectedIndex = parseInt(interaction.values[0].replace('track_', ''));
-            const songInfo = searchResults[selectedIndex];
-
-            const serverQueue = getOrCreateQueue(message);
-            serverQueue.songs.push(songInfo);
-            addToHistory(message.guild.id, songInfo);
-
-            const updatedEmbed = new EmbedBuilder()
-                .setColor('#00FF00')
-                .setTitle('✅ Đã thêm vào hàng đợi')
-                .setDescription(`[${songInfo.name}](${songInfo.permalink || songInfo.url})`)
-                .addFields(
-                    { name: '👤 Nghệ sĩ', value: songInfo.user?.name || 'Unknown', inline: true },
-                    { name: '⏱️ Thời lượng', value: songInfo.durationRaw || 'N/A', inline: true },
-                    { name: '📊 Vị trí', value: `#${serverQueue.songs.length}`, inline: true },
-                    { name: '👤 Người chọn', value: interaction.user.tag, inline: true }
+                    { name: '📊 Vị trí', value: `#${position}`, inline: true }
                 )
                 .setThumbnail(songInfo.thumbnail?.url || null);
 
-            await interaction.update({
-                embeds: [updatedEmbed],
-                components: []
-            });
-
-            if (!serverQueue.connection) {
-                joinAndPlay(message, voiceChannel);
-            }
-
-        } catch (error) {
-            const timeoutEmbed = new EmbedBuilder()
-                .setColor('#FF0000')
-                .setTitle('⏰ Hết thời gian chọn')
-                .setDescription('Bạn đã không chọn bài hát trong 60 giây!')
-                .setFooter({ text: 'Dùng !play <tên> để tìm kiếm lại' });
-
-            await response.edit({
-                embeds: [timeoutEmbed],
-                components: []
-            });
+            await message.reply({ embeds: [embed] });
+            return;
         }
 
+        // Tìm kiếm -> Menu chọn
+        await runSearchSelection(message, query, 'select_song', 'play');
     } catch (error) {
-        console.error('Lỗi play:', error);
-        message.reply('❌ Lỗi: ' + error.message);
+        console.error('Lỗi playHandler:', error);
+        await message.reply('❌ Lỗi: ' + error.message).catch(() => {});
     }
 }
 
 async function searchHandler(message, query) {
+    await ensureSoundCloudReady();
     try {
-        const searchResults = await play.search(query, {
-            source: { soundcloud: "tracks" },
-            limit: 10
-        });
-
-        if (!searchResults || searchResults.length === 0) {
-            return message.reply('❌ Không tìm thấy bài hát nào!');
-        }
-
-        const selectMenu = new StringSelectMenuBuilder()
-            .setCustomId(`search_select_${message.author.id}`)
-            .setPlaceholder('🔍 Chọn bài hát để phát...')
-            .addOptions(
-                searchResults.map((track, index) => ({
-                    label: track.name.substring(0, 100),
-                    description: `👤 ${track.user?.name || 'Unknown'} | ⏱️ ${track.durationRaw || 'N/A'}`.substring(0, 100),
-                    value: `search_track_${index}`,
-                    emoji: '🎵'
-                }))
-            );
-
-        const row = new ActionRowBuilder().addComponents(selectMenu);
-
-        const embed = new EmbedBuilder()
-            .setColor('#FF7700')
-            .setTitle(`🔍 Kết quả tìm kiếm cho: "${query}"`)
-            .setDescription('👇 **Chọn bài hát từ menu bên dưới** (Hết hạn sau 60 giây)')
-            .addFields(
-                searchResults.map((track, index) => ({
-                    name: `${index + 1}. ${track.name}`,
-                    value: `👤 ${track.user?.name || 'Unknown'} | ⏱️ ${track.durationRaw || 'N/A'} | [Link](${track.permalink || track.url})`,
-                    inline: false
-                }))
-            )
-            .setFooter({ text: `Tìm thấy ${searchResults.length} kết quả | Menu tự hủy sau 60s` });
-
-        const response = await message.reply({
-            embeds: [embed],
-            components: [row]
-        });
-
-        const filter = i => i.customId === `search_select_${message.author.id}` && i.user.id === message.author.id;
-
-        try {
-            const interaction = await response.awaitMessageComponent({ filter, time: 60000 });
-
-            const selectedIndex = parseInt(interaction.values[0].replace('search_track_', ''));
-            const songInfo = searchResults[selectedIndex];
-
-            const voiceChannel = message.member?.voice.channel;
-            if (!voiceChannel) {
-                return interaction.update({
-                    content: '❌ Bạn phải vào kênh thoại trước!',
-                    embeds: [],
-                    components: []
-                });
-            }
-
-            const serverQueue = getOrCreateQueue(message);
-            serverQueue.songs.push(songInfo);
-            addToHistory(message.guild.id, songInfo);
-
-            const updatedEmbed = new EmbedBuilder()
-                .setColor('#00FF00')
-                .setTitle('✅ Đã thêm vào hàng đợi')
-                .setDescription(`[${songInfo.name}](${songInfo.permalink || songInfo.url})`)
-                .addFields(
-                    { name: '👤 Nghệ sĩ', value: songInfo.user?.name || 'Unknown', inline: true },
-                    { name: '⏱️ Thời lượng', value: songInfo.durationRaw || 'N/A', inline: true },
-                    { name: '📊 Vị trí', value: `#${serverQueue.songs.length}`, inline: true },
-                    { name: '👤 Người chọn', value: interaction.user.tag, inline: true }
-                )
-                .setThumbnail(songInfo.thumbnail?.url || null);
-
-            await interaction.update({
-                embeds: [updatedEmbed],
-                components: []
-            });
-
-            if (!serverQueue.connection) {
-                joinAndPlay(message, voiceChannel);
-            }
-
-        } catch (error) {
-            const timeoutEmbed = new EmbedBuilder()
-                .setColor('#FF0000')
-                .setTitle('⏰ Hết thời gian chọn')
-                .setDescription('Bạn đã không chọn bài hát trong 60 giây!')
-                .setFooter({ text: 'Dùng !search <từ khóa> để tìm kiếm lại' });
-
-            await response.edit({
-                embeds: [timeoutEmbed],
-                components: []
-            });
-        }
-
+        await runSearchSelection(message, query, 'search_select', 'search');
     } catch (error) {
-        console.error('Lỗi search:', error);
-        message.reply('❌ Lỗi tìm kiếm: ' + error.message);
+        console.error('Lỗi searchHandler:', error);
+        await message.reply('❌ Lỗi tìm kiếm: ' + error.message).catch(() => {});
+    }
+}
+
+async function runSearchSelection(message, query, idPrefix, cmdName) {
+    const searchResults = await play.search(query, {
+        source: { soundcloud: 'tracks' },
+        limit: 10,
+    });
+
+    if (!searchResults || searchResults.length === 0) {
+        return message.reply('❌ Không tìm thấy bài hát nào!');
+    }
+
+    const customId = `${idPrefix}_${message.author.id}_${Date.now()}`;
+    const selectMenu = new StringSelectMenuBuilder()
+        .setCustomId(customId)
+        .setPlaceholder('🎵 Chọn bài hát muốn phát...')
+        .addOptions(
+            searchResults.map((track, index) => ({
+                label: (track.name || 'Unknown').slice(0, 100),
+                description: `👤 ${track.user?.name || 'Unknown'} | ⏱️ ${track.durationRaw || 'N/A'}`.slice(0, 100),
+                value: `track_${index}`,
+                emoji: index === 0 ? '🎵' : '🎶',
+            }))
+        );
+
+    const row = new ActionRowBuilder().addComponents(selectMenu);
+
+    const embed = new EmbedBuilder()
+        .setColor('#FF7700')
+        .setTitle(`🔍 Kết quả tìm kiếm cho: "${query.slice(0, 180)}"`)
+        .setDescription('👇 **Chọn bài hát từ menu bên dưới** (Hết hạn sau 60 giây)')
+        .addFields(
+            searchResults.map((track, index) => ({
+                name: `${index + 1}. ${(track.name || 'Unknown').slice(0, 240)}`,
+                value: `👤 ${track.user?.name || 'Unknown'} | ⏱️ ${track.durationRaw || 'N/A'}${cmdName === 'search' ? ` | [Link](${track.permalink || track.url})` : ''}`.slice(0, 1000),
+                inline: false,
+            }))
+        )
+        .setFooter({ text: `Tìm thấy ${searchResults.length} kết quả | Menu sẽ tự hủy sau 60s` });
+
+    const response = await message.reply({ embeds: [embed], components: [row] });
+
+    const filter = (i) => i.customId === customId && i.user.id === message.author.id;
+
+    try {
+        const interaction = await response.awaitMessageComponent({ filter, time: 60_000 });
+        const selectedIndex = parseInt(interaction.values[0].replace('track_', ''), 10);
+        const songInfo = searchResults[selectedIndex];
+
+        if (!songInfo) {
+            return interaction.update({
+                content: '❌ Lựa chọn không hợp lệ!',
+                embeds: [],
+                components: [],
+            });
+        }
+
+        const voiceChannel = message.member?.voice?.channel;
+        if (!voiceChannel) {
+            return interaction.update({
+                content: '❌ Bạn phải vào kênh thoại trước!',
+                embeds: [],
+                components: [],
+            });
+        }
+
+        const permissions = voiceChannel.permissionsFor(message.client.user);
+        if (
+            !permissions?.has(PermissionFlagsBits.Connect) ||
+            !permissions?.has(PermissionFlagsBits.Speak)
+        ) {
+            return interaction.update({
+                content: '❌ Bot cần quyền **Kết nối** và **Nói** trong kênh thoại!',
+                embeds: [],
+                components: [],
+            });
+        }
+
+        const { position } = await startOrAppendTrack(message, voiceChannel, songInfo);
+
+        const updatedEmbed = new EmbedBuilder()
+            .setColor('#00FF00')
+            .setTitle('✅ Đã thêm vào hàng đợi')
+            .setDescription(`[${songInfo.name}](${songInfo.permalink || songInfo.url})`)
+            .addFields(
+                { name: '👤 Nghệ sĩ', value: songInfo.user?.name || 'Unknown', inline: true },
+                { name: '⏱️ Thời lượng', value: songInfo.durationRaw || 'N/A', inline: true },
+                { name: '📊 Vị trí', value: `#${position}`, inline: true },
+                { name: '👤 Người chọn', value: interaction.user.tag, inline: true }
+            )
+            .setThumbnail(songInfo.thumbnail?.url || null);
+
+        await interaction.update({ embeds: [updatedEmbed], components: [] });
+    } catch {
+        const timeoutEmbed = new EmbedBuilder()
+            .setColor('#FF0000')
+            .setTitle('⏰ Hết thời gian chọn')
+            .setDescription('Bạn đã không chọn bài hát trong 60 giây!')
+            .setFooter({ text: `Dùng !${cmdName} <tên> để tìm kiếm lại` });
+
+        await response.edit({ embeds: [timeoutEmbed], components: [] }).catch(() => {});
     }
 }
 
@@ -565,9 +671,7 @@ async function queueHandler(message) {
     if (!serverQueue || serverQueue.songs.length === 0) {
         return message.reply('📭 Hàng đợi trống!');
     }
-
-    const embed = createQueueEmbed(serverQueue);
-    message.reply({ embeds: [embed] });
+    await message.reply({ embeds: [createQueueEmbed(serverQueue)] });
 }
 
 async function npHandler(message) {
@@ -575,69 +679,70 @@ async function npHandler(message) {
     if (!serverQueue || serverQueue.songs.length === 0) {
         return message.reply('❌ Không có bài nào đang phát!');
     }
-
-    const embed = createNPEmbed(serverQueue);
-    message.reply({ embeds: [embed] });
+    await message.reply({ embeds: [createNPEmbed(serverQueue)] });
 }
 
 async function pauseHandler(message) {
     const serverQueue = queues.get(message.guild.id);
     if (!serverQueue?.player) return message.reply('❌ Không có bài nào đang phát!');
-    if (serverQueue.player.state.status === 'paused') return message.reply('⏸️ Đã tạm dừng rồi!');
-
+    if (serverQueue.player.state.status === AudioPlayerStatus.Paused) {
+        return message.reply('⏸️ Đã tạm dừng rồi!');
+    }
     serverQueue.player.pause();
-    message.reply('⏸️ Đã tạm dừng!');
+    await message.reply('⏸️ Đã tạm dừng!');
 }
 
 async function resumeHandler(message) {
     const serverQueue = queues.get(message.guild.id);
     if (!serverQueue?.player) return message.reply('❌ Không có bài nào đang phát!');
-    if (serverQueue.player.state.status !== 'paused') return message.reply('▶️ Nhạc đang phát rồi!');
-
+    if (serverQueue.player.state.status !== AudioPlayerStatus.Paused) {
+        return message.reply('▶️ Nhạc đang phát rồi!');
+    }
     serverQueue.player.unpause();
-    message.reply('▶️ Đã tiếp tục!');
+    await message.reply('▶️ Đã tiếp tục!');
 }
 
 async function skipHandler(message) {
     const serverQueue = queues.get(message.guild.id);
-    if (!serverQueue?.player) return message.reply('❌ Không có bài nào đang phát!');
+    if (!serverQueue?.player || serverQueue.songs.length === 0) {
+        return message.reply('❌ Không có bài nào đang phát!');
+    }
 
     const skipped = serverQueue.songs[0];
-    serverQueue.player.stop();
+    serverQueue.skipOnce = true;
+    serverQueue.player.stop(true);
 
     const embed = new EmbedBuilder()
         .setColor('#FFA500')
         .setTitle('⏭️ Đã skip')
         .setDescription(`[${skipped.name}](${skipped.permalink || skipped.url})`);
 
-    message.reply({ embeds: [embed] });
+    await message.reply({ embeds: [embed] });
 }
 
 async function removeHandler(message, indexStr) {
     const serverQueue = queues.get(message.guild.id);
-    if (!serverQueue || serverQueue.songs.length === 0) return message.reply('❌ Hàng đợi trống!');
+    if (!serverQueue || serverQueue.songs.length < 2) {
+        return message.reply('❌ Không có bài nào trong hàng đợi để xóa!');
+    }
 
-    const index = parseInt(indexStr);
+    const index = parseInt(indexStr, 10);
     if (isNaN(index) || index < 1 || index >= serverQueue.songs.length) {
         return message.reply(`❌ Nhập số từ 1 đến ${serverQueue.songs.length - 1}!`);
     }
 
     const removed = serverQueue.songs.splice(index, 1)[0];
-    message.reply(`🗑️ Đã xóa: **${removed.name}**`);
+    await message.reply(`🗑️ Đã xóa: **${removed.name}**`);
 }
 
 async function shuffleHandler(message) {
     const serverQueue = queues.get(message.guild.id);
-    if (!serverQueue || serverQueue.songs.length < 2) return message.reply('❌ Cần ít nhất 2 bài!');
-
-    const current = serverQueue.songs.shift();
-    for (let i = serverQueue.songs.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [serverQueue.songs[i], serverQueue.songs[j]] = [serverQueue.songs[j], serverQueue.songs[i]];
+    if (!serverQueue || serverQueue.songs.length < 3) {
+        return message.reply('❌ Cần ít nhất 3 bài (gồm bài đang phát) để trộn!');
     }
-    serverQueue.songs.unshift(current);
 
-    message.reply('🔀 Đã trộn danh sách!');
+    shuffleUpcomingSongs(serverQueue);
+    await message.reply('🔀 Đã trộn danh sách!');
 }
 
 async function loopHandler(message) {
@@ -651,42 +756,40 @@ async function loopHandler(message) {
         .setTitle(serverQueue.loop ? '🔁 Loop: BẬT' : '🔁 Loop: TẮT')
         .setDescription(serverQueue.loop ? 'Bài hát sẽ lặp lại' : 'Phát bình thường');
 
-    message.reply({ embeds: [embed] });
+    await message.reply({ embeds: [embed] });
 }
 
 async function volumeHandler(message, volStr) {
     const serverQueue = queues.get(message.guild.id);
     if (!serverQueue?.player) return message.reply('❌ Không có bài nào đang phát!');
 
-    const volume = parseInt(volStr);
+    const volume = parseInt(volStr, 10);
     if (isNaN(volume) || volume < 0 || volume > 200) {
         return message.reply('❌ Vui lòng nhập âm lượng từ 0-200!');
     }
 
     serverQueue.volume = volume / 100;
 
-    if (serverQueue.resource && serverQueue.resource.volume && typeof serverQueue.resource.volume.setVolume === 'function') {
+    if (serverQueue.resource?.volume?.setVolume) {
         serverQueue.resource.volume.setVolume(serverQueue.volume);
     }
 
+    const filled = Math.floor(volume / 10);
     const embed = new EmbedBuilder()
         .setColor('#0099FF')
         .setTitle('🔊 Âm lượng')
-        .setDescription(`${'█'.repeat(Math.floor(volume / 10))}${'░'.repeat(20 - Math.floor(volume / 10))}`)
+        .setDescription(`${'█'.repeat(filled)}${'░'.repeat(20 - filled)}`)
         .addFields({ name: 'Giá trị', value: `${volume}%`, inline: true });
 
-    message.reply({ embeds: [embed] });
+    await message.reply({ embeds: [embed] });
 }
 
 async function stopHandler(message) {
     const serverQueue = queues.get(message.guild.id);
-    if (!serverQueue?.connection) return message.reply('❌ Bot không ở trong kênh!');
+    if (!serverQueue) return message.reply('❌ Bot không ở trong kênh!');
 
-    serverQueue.songs = [];
-    serverQueue.player?.stop();
-    serverQueue.connection.destroy();
-    queues.delete(message.guild.id);
-    message.reply('⏹️ Đã dừng và rời kênh!');
+    cleanupQueue(message.guild.id);
+    await message.reply('⏹️ Đã dừng và rời kênh!');
 }
 
 async function filterHandler(message, args) {
@@ -699,7 +802,7 @@ async function filterHandler(message, args) {
     }
 
     const filterName = args[0].toLowerCase();
-    if (!filters[filterName]) {
+    if (!(filterName in filters)) {
         return message.reply('❌ Filter không tồn tại! Dùng `!filter` để xem danh sách');
     }
 
@@ -709,17 +812,26 @@ async function filterHandler(message, args) {
         .setColor('#FF00FF')
         .setTitle('🎨 Audio Filter')
         .setDescription(`Filter: **${filterName}**`)
-        .addFields({ name: 'FFmpeg', value: `\`${filters[filterName]}\`` });
+        .addFields({ name: 'FFmpeg', value: `\`${filters[filterName] || 'none (normal)'}\`` });
 
-    message.reply({ embeds: [embed] });
+    await message.reply({ embeds: [embed] });
 
-    if (serverQueue.player.state.status === 'playing') {
-        serverQueue.player.stop();
+    // Đánh dấu replay bài hiện tại với filter mới (không shift queue)
+    if (serverQueue.songs.length > 0 && serverQueue.player.state.status !== AudioPlayerStatus.Idle) {
+        serverQueue.replayCurrent = true;
+        serverQueue.player.stop(true);
     }
 }
 
-async function saveQueueHandler(message, name) {
-    if (!name) return message.reply('❌ Vui lòng đặt tên: `!save <tên>`');
+function sanitizeQueueName(name) {
+    if (!name || typeof name !== 'string') return null;
+    const cleaned = name.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+    return cleaned.length > 0 ? cleaned : null;
+}
+
+async function saveQueueHandler(message, rawName) {
+    const name = sanitizeQueueName(rawName);
+    if (!name) return message.reply('❌ Vui lòng đặt tên hợp lệ (chỉ gồm chữ, số, `_`, `-`): `!save <tên>`');
 
     const serverQueue = queues.get(message.guild.id);
     if (!serverQueue || serverQueue.songs.length === 0) {
@@ -727,22 +839,22 @@ async function saveQueueHandler(message, name) {
     }
 
     const saveData = {
-        name: name,
-        songs: serverQueue.songs.map(s => ({
+        name,
+        songs: serverQueue.songs.map((s) => ({
             name: s.name,
             url: s.permalink || s.url,
             user: s.user?.name,
-            duration: s.durationRaw
+            duration: s.durationRaw,
         })),
         filter: serverQueue.filter,
         volume: serverQueue.volume,
         loop: serverQueue.loop,
         savedBy: message.author.tag,
-        savedAt: new Date().toISOString()
+        savedAt: new Date().toISOString(),
     };
 
     const filePath = path.join(DATA_PATH, `queue_${message.guild.id}_${name}.json`);
-    fs.writeFileSync(filePath, JSON.stringify(saveData, null, 2));
+    await fs.promises.writeFile(filePath, JSON.stringify(saveData, null, 2), 'utf8');
 
     const embed = new EmbedBuilder()
         .setColor('#00FF00')
@@ -753,57 +865,82 @@ async function saveQueueHandler(message, name) {
             { name: '👤 Người lưu', value: message.author.tag, inline: true }
         );
 
-    message.reply({ embeds: [embed] });
+    await message.reply({ embeds: [embed] });
 }
 
-async function loadQueueHandler(message, name) {
-    if (!name) return message.reply('❌ Vui lòng nhập tên: `!load <tên>`');
+async function loadQueueHandler(message, rawName) {
+    const name = sanitizeQueueName(rawName);
+    if (!name) return message.reply('❌ Vui lòng nhập tên hợp lệ: `!load <tên>`');
 
     const filePath = path.join(DATA_PATH, `queue_${message.guild.id}_${name}.json`);
-
     if (!fs.existsSync(filePath)) {
         return message.reply('❌ Không tìm thấy danh sách đã lưu! Dùng `!saved` để xem danh sách');
     }
 
-    const saveData = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    const serverQueue = getOrCreateQueue(message);
+    const voiceChannel = await ensureVoicePermissions(message);
+    if (!voiceChannel) return;
 
-    for (const savedSong of saveData.songs) {
+    await ensureSoundCloudReady();
+
+    let saveData;
+    try {
+        const raw = await fs.promises.readFile(filePath, 'utf8');
+        saveData = JSON.parse(raw);
+    } catch {
+        return message.reply('❌ File lưu bị lỗi hoặc không đọc được!');
+    }
+
+    const loadingMsg = await message.reply(`🔄 Đang tải playlist **${name}**...`);
+    const serverQueue = getOrCreateQueue(message, voiceChannel);
+    clearIdleTimer(serverQueue);
+    serverQueue.textChannel = message.channel;
+    serverQueue.voiceChannel = voiceChannel;
+
+    let loadedCount = 0;
+    for (const savedSong of saveData.songs || []) {
         try {
+            if (!savedSong?.url) continue;
             const songInfo = await play.soundcloud(savedSong.url);
-            serverQueue.songs.push(songInfo);
+            if (songInfo) {
+                serverQueue.songs.push(songInfo);
+                loadedCount++;
+            }
         } catch (e) {
-            console.error(`Không thể tải: ${savedSong.name}`);
+            console.warn(`⚠️ Không thể tải lại: ${savedSong?.name} (${e.message})`);
         }
     }
 
-    serverQueue.filter = saveData.filter || 'normal';
-    serverQueue.volume = saveData.volume || 0.5;
-    serverQueue.loop = saveData.loop || false;
+    serverQueue.filter = saveData.filter && saveData.filter in filters ? saveData.filter : 'normal';
+    serverQueue.volume = typeof saveData.volume === 'number'
+        ? Math.min(2, Math.max(0, saveData.volume))
+        : 0.5;
+    serverQueue.loop = Boolean(saveData.loop);
 
     const embed = new EmbedBuilder()
         .setColor('#00FF00')
         .setTitle('📂 Đã tải danh sách phát')
         .addFields(
             { name: '📝 Tên', value: name, inline: true },
-            { name: '📊 Số bài', value: `${serverQueue.songs.length}`, inline: true },
+            { name: '📊 Tải thành công', value: `${loadedCount}/${(saveData.songs || []).length}`, inline: true },
             { name: '🎨 Filter', value: serverQueue.filter, inline: true }
         );
 
-    message.reply({ embeds: [embed] });
+    await loadingMsg.edit({ content: null, embeds: [embed] });
 
-    if (!serverQueue.connection) {
-        const voiceChannel = message.member?.voice.channel;
-        if (voiceChannel) {
-            joinAndPlay(message, voiceChannel);
+    if (serverQueue.songs.length > 0) {
+        if (!serverQueue.connection || serverQueue.connection.state.status === VoiceConnectionStatus.Destroyed) {
+            await joinAndPlay(message, voiceChannel);
+        } else if (!serverQueue.isPlaying && !serverQueue.isLoading) {
+            playSong(message.guild.id);
         }
     }
 }
 
 async function listSavedHandler(message) {
-    const files = fs.readdirSync(DATA_PATH)
-        .filter(f => f.startsWith(`queue_${message.guild.id}_`))
-        .map(f => f.replace(`queue_${message.guild.id}_`, '').replace('.json', ''));
+    const prefix = `queue_${message.guild.id}_`;
+    const files = (await fs.promises.readdir(DATA_PATH))
+        .filter((f) => f.startsWith(prefix) && f.endsWith('.json'))
+        .map((f) => f.slice(prefix.length, -5));
 
     if (files.length === 0) {
         return message.reply('📭 Chưa có danh sách nào được lưu!');
@@ -812,29 +949,33 @@ async function listSavedHandler(message) {
     const embed = new EmbedBuilder()
         .setColor('#0099FF')
         .setTitle('💾 Danh sách đã lưu')
-        .setDescription(files.map((f, i) => `**${i + 1}.** ${f}`).join('\n'))
-        .setFooter({ text: `Dùng !load <tên> để tải` });
+        .setDescription(files.map((f, i) => `**${i + 1}.** ${f}`).join('\n').slice(0, 4000))
+        .setFooter({ text: 'Dùng !load <tên> để tải' });
 
-    message.reply({ embeds: [embed] });
+    await message.reply({ embeds: [embed] });
 }
 
 async function historyHandler(message) {
     const guildHistory = history.get(message.guild.id) || [];
-
     if (guildHistory.length === 0) {
         return message.reply('📜 Chưa có lịch sử phát!');
+    }
+
+    const items = guildHistory.slice(-20).reverse();
+    let description = '';
+    for (let i = 0; i < items.length; i++) {
+        const s = items[i];
+        const line = `**${i + 1}.** [${s.name}](${s.url}) - ${s.user || 'Unknown'}\n`;
+        if (description.length + line.length > 3950) break;
+        description += line;
     }
 
     const embed = new EmbedBuilder()
         .setColor('#FFA500')
         .setTitle('📜 Lịch sử phát (20 bài gần nhất)')
-        .setDescription(
-            guildHistory.slice(-20).reverse().map((s, i) =>
-                `**${i + 1}.** [${s.name}](${s.url}) - ${s.user || 'Unknown'}`
-            ).join('\n')
-        );
+        .setDescription(description || 'Trống');
 
-    message.reply({ embeds: [embed] });
+    await message.reply({ embeds: [embed] });
 }
 
 async function autoplayHandler(message) {
@@ -848,27 +989,25 @@ async function autoplayHandler(message) {
         .setTitle(serverQueue.autoplay ? '🔄 Autoplay: BẬT' : '🔄 Autoplay: TẮT')
         .setDescription(serverQueue.autoplay ? 'Sẽ tự động phát bài liên quan' : 'Sẽ dừng khi hết queue');
 
-    message.reply({ embeds: [embed] });
+    await message.reply({ embeds: [embed] });
 }
 
 async function panelHandler(message) {
     const serverQueue = queues.get(message.guild.id);
 
-    const row1 = new ActionRowBuilder()
-        .addComponents(
-            new ButtonBuilder().setCustomId('pause_btn').setLabel('⏸️ Pause').setStyle(ButtonStyle.Primary),
-            new ButtonBuilder().setCustomId('resume_btn').setLabel('▶️ Resume').setStyle(ButtonStyle.Success),
-            new ButtonBuilder().setCustomId('skip_btn').setLabel('⏭️ Skip').setStyle(ButtonStyle.Secondary),
-            new ButtonBuilder().setCustomId('stop_btn').setLabel('⏹️ Stop').setStyle(ButtonStyle.Danger),
-        );
+    const row1 = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('pause_btn').setLabel('⏸️ Pause').setStyle(ButtonStyle.Primary),
+        new ButtonBuilder().setCustomId('resume_btn').setLabel('▶️ Resume').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId('skip_btn').setLabel('⏭️ Skip').setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId('stop_btn').setLabel('⏹️ Stop').setStyle(ButtonStyle.Danger)
+    );
 
-    const row2 = new ActionRowBuilder()
-        .addComponents(
-            new ButtonBuilder().setCustomId('loop_btn').setLabel('🔁 Loop').setStyle(ButtonStyle.Primary),
-            new ButtonBuilder().setCustomId('shuffle_btn').setLabel('🔀 Shuffle').setStyle(ButtonStyle.Success),
-            new ButtonBuilder().setCustomId('queue_btn').setLabel('📋 Queue').setStyle(ButtonStyle.Secondary),
-            new ButtonBuilder().setCustomId('np_btn').setLabel('🎵 Now Playing').setStyle(ButtonStyle.Secondary),
-        );
+    const row2 = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('loop_btn').setLabel('🔁 Loop').setStyle(ButtonStyle.Primary),
+        new ButtonBuilder().setCustomId('shuffle_btn').setLabel('🔀 Shuffle').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId('queue_btn').setLabel('📋 Queue').setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId('np_btn').setLabel('🎵 Now Playing').setStyle(ButtonStyle.Secondary)
+    );
 
     const embed = new EmbedBuilder()
         .setColor('#FF0000')
@@ -877,15 +1016,16 @@ async function panelHandler(message) {
         .setFooter({ text: 'Yêu cầu role DJ để sử dụng' });
 
     if (serverQueue && serverQueue.songs.length > 0) {
-        embed.addFields({ name: '🎵 Đang phát', value: serverQueue.songs[0].name });
+        embed.addFields({ name: '🎵 Đang phát', value: serverQueue.songs[0].name.slice(0, 1000) });
     }
 
-    message.channel.send({ embeds: [embed], components: [row1, row2] });
+    await message.channel.send({ embeds: [embed], components: [row1, row2] });
 }
 
 async function statsHandler(message) {
     const serverQueue = queues.get(message.guild.id);
     const guildHistory = history.get(message.guild.id) || [];
+    const volPercent = Math.round((serverQueue?.volume ?? 0.5) * 100);
 
     const embed = new EmbedBuilder()
         .setColor('#FF0000')
@@ -895,13 +1035,13 @@ async function statsHandler(message) {
             { name: '📋 Trong queue', value: `${serverQueue?.songs.length || 0} bài`, inline: true },
             { name: '🔁 Loop', value: serverQueue?.loop ? 'Bật' : 'Tắt', inline: true },
             { name: '🔄 Autoplay', value: serverQueue?.autoplay ? 'Bật' : 'Tắt', inline: true },
-            { name: '🔊 Volume', value: `${(serverQueue?.volume || 0.5) * 100}%`, inline: true },
+            { name: '🔊 Volume', value: `${volPercent}%`, inline: true },
             { name: '🎨 Filter', value: serverQueue?.filter || 'normal', inline: true },
             { name: '📜 Lịch sử', value: `${guildHistory.length} bài`, inline: true },
             { name: '⏱️ Uptime', value: formatUptime(process.uptime()), inline: true }
         );
 
-    message.reply({ embeds: [embed] });
+    await message.reply({ embeds: [embed] });
 }
 
 async function helpHandler(message) {
@@ -912,354 +1052,678 @@ async function helpHandler(message) {
         .addFields(
             {
                 name: '📌 PHÁT NHẠC',
-                value: '`!play <tên/link>` - Phát nhạc/playlist\n`!search <từ khóa>` - Tìm kiếm',
-                inline: false
+                value: '`!play <tên/link>` (`!p`) - Phát nhạc/playlist\n`!search <từ khóa>` - Tìm kiếm',
+                inline: false,
             },
             {
                 name: '📋 QUẢN LÝ',
-                value: '`!queue` - Danh sách phát\n`!np` - Bài đang phát\n`!remove <số>` - Xóa bài\n`!history` - Lịch sử',
-                inline: false
+                value: '`!queue` (`!q`) - Danh sách phát\n`!np` - Bài đang phát\n`!remove <số>` - Xóa bài\n`!history` - Lịch sử',
+                inline: false,
             },
             {
                 name: '🎛️ ĐIỀU KHIỂN',
-                value: '`!pause` - Tạm dừng\n`!resume` - Tiếp tục\n`!skip` - Bỏ qua\n`!shuffle` - Trộn\n`!loop` - Lặp\n`!stop` - Dừng',
-                inline: false
+                value: '`!pause` - Tạm dừng\n`!resume` - Tiếp tục\n`!skip` (`!s`) - Bỏ qua\n`!shuffle` - Trộn\n`!loop` - Lặp\n`!stop` - Dừng',
+                inline: false,
             },
             {
                 name: '🎨 HIỆU ỨNG',
-                value: '`!filter <tên>` - Audio filter\n`!volume <0-200>` - Âm lượng',
-                inline: false
+                value: '`!filter <tên>` - Audio filter\n`!volume <0-200>` (`!vol`) - Âm lượng',
+                inline: false,
             },
             {
                 name: '💾 LƯU TRỮ',
                 value: '`!save <tên>` - Lưu queue\n`!load <tên>` - Tải queue\n`!saved` - DS đã lưu',
-                inline: false
+                inline: false,
             },
             {
                 name: '🔄 TỰ ĐỘNG',
                 value: '`!autoplay` - Bật/tắt tự động phát\n`!panel` - Bảng điều khiển\n`!stats` - Thống kê',
-                inline: false
+                inline: false,
             }
         )
         .setFooter({ text: 'Powered by SoundCloud | Made with ❤️' });
 
-    message.reply({ embeds: [embed] });
+    await message.reply({ embeds: [embed] });
 }
 
 // ============ CÁC HÀM HỖ TRỢ ============
 
-function hasDJPermission(message) {
-    if (message.member.permissions.has('ManageChannels')) return true;
-    if (message.member.roles.cache.some(r => r.name === DJ_ROLE_NAME)) return true;
-    return false;
+function hasDJMemberPermission(member) {
+    if (!member) return false;
+    if (member.permissions.has(PermissionFlagsBits.ManageChannels)) return true;
+    return member.roles.cache.some((r) => r.name === DJ_ROLE_NAME);
 }
 
-function getOrCreateQueue(message) {
+function hasDJPermission(message) {
+    return hasDJMemberPermission(message.member);
+}
+
+function shuffleUpcomingSongs(serverQueue) {
+    const current = serverQueue.songs.shift();
+    for (let i = serverQueue.songs.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [serverQueue.songs[i], serverQueue.songs[j]] = [serverQueue.songs[j], serverQueue.songs[i]];
+    }
+    serverQueue.songs.unshift(current);
+}
+
+function getOrCreateQueue(message, voiceChannel) {
     const guildId = message.guild.id;
     if (!queues.has(guildId)) {
         queues.set(guildId, {
+            guildId,
             textChannel: message.channel,
-            voiceChannel: message.member.voice.channel,
+            voiceChannel: voiceChannel || message.member.voice.channel,
             connection: null,
             player: null,
             resource: null,
+            currentStream: null,
+            currentFfmpeg: null,
             songs: [],
             volume: 0.5,
             loop: false,
             autoplay: false,
-            filter: 'normal'
+            filter: 'normal',
+            isPlaying: false,
+            isLoading: false,
+            replayCurrent: false,
+            skipOnce: false,
+            hadError: false,
+            destroyed: false,
+            playToken: 0,
+            consecutiveErrors: 0,
+            idleTimer: null,
         });
     }
     return queues.get(guildId);
 }
 
+function clearIdleTimer(serverQueue) {
+    if (serverQueue?.idleTimer) {
+        clearTimeout(serverQueue.idleTimer);
+        serverQueue.idleTimer = null;
+    }
+}
+
+function destroyActiveAudio(serverQueue) {
+    if (!serverQueue) return;
+
+    if (serverQueue.currentFfmpeg) {
+        try {
+            serverQueue.currentFfmpeg.kill('SIGKILL');
+        } catch {}
+        serverQueue.currentFfmpeg = null;
+    }
+
+    if (serverQueue.currentStream) {
+        try {
+            if (!serverQueue.currentStream.destroyed) {
+                serverQueue.currentStream.destroy();
+            }
+        } catch {}
+        serverQueue.currentStream = null;
+    }
+
+    serverQueue.resource = null;
+}
+
+function cleanupQueue(guildId) {
+    const serverQueue = queues.get(guildId);
+    if (!serverQueue) return;
+
+    serverQueue.destroyed = true;
+    serverQueue.playToken++;
+    serverQueue.songs = [];
+    clearIdleTimer(serverQueue);
+    destroyActiveAudio(serverQueue);
+
+    if (serverQueue.player) {
+        try {
+            serverQueue.player.removeAllListeners();
+            serverQueue.player.stop(true);
+        } catch {}
+        serverQueue.player = null;
+    }
+
+    if (serverQueue.connection) {
+        try {
+            serverQueue.connection.removeAllListeners();
+            if (serverQueue.connection.state.status !== VoiceConnectionStatus.Destroyed) {
+                serverQueue.connection.destroy();
+            }
+        } catch {}
+        serverQueue.connection = null;
+    }
+
+    queues.delete(guildId);
+}
+
 function addToHistory(guildId, song) {
+    if (!song) return;
     if (!history.has(guildId)) {
         history.set(guildId, []);
     }
     const guildHistory = history.get(guildId);
+    const url = song.permalink || song.url;
+    const last = guildHistory[guildHistory.length - 1];
+    if (last && last.url === url) return;
+
     guildHistory.push({
         name: song.name,
-        url: song.permalink || song.url,
+        url,
         user: song.user?.name,
         duration: song.durationRaw,
-        playedAt: new Date().toISOString()
+        playedAt: new Date().toISOString(),
     });
 
-    if (guildHistory.length > 100) {
+    if (guildHistory.length > HISTORY_LIMIT) {
         guildHistory.shift();
     }
 }
 
 function createQueueEmbed(serverQueue) {
-    const embed = new EmbedBuilder()
+    let description = '';
+    for (let i = 0; i < serverQueue.songs.length; i++) {
+        const song = serverQueue.songs[i];
+        const prefix = i === 0 ? '▶️ ' : `${i}. `;
+        const line = `${prefix}[${song.name}](${song.permalink || song.url}) | \`${song.durationRaw || 'N/A'}\`\n`;
+        if (description.length + line.length > 3950) {
+            description += `... và ${serverQueue.songs.length - i} bài nữa`;
+            break;
+        }
+        description += line;
+    }
+
+    return new EmbedBuilder()
         .setColor('#0099FF')
         .setTitle('📋 Danh sách phát')
-        .setDescription(
-            serverQueue.songs.map((song, i) => {
-                const prefix = i === 0 ? '▶️ ' : `${i}. `;
-                return `${prefix}[${song.name}](${song.permalink || song.url}) | \`${song.durationRaw || 'N/A'}\``;
-            }).join('\n').substring(0, 4000) || 'Trống'
-        )
+        .setDescription(description || 'Trống')
         .addFields(
             { name: '📊 Tổng số bài', value: `${serverQueue.songs.length}`, inline: true },
             { name: '🔁 Loop', value: serverQueue.loop ? 'Bật' : 'Tắt', inline: true },
             { name: '🔄 Autoplay', value: serverQueue.autoplay ? 'Bật' : 'Tắt', inline: true }
         );
-
-    return embed;
 }
 
 function createNPEmbed(serverQueue) {
     const song = serverQueue.songs[0];
-    const embed = new EmbedBuilder()
+    const volPercent = Math.round((serverQueue.volume ?? 0.5) * 100);
+
+    return new EmbedBuilder()
         .setColor('#FF0000')
         .setTitle('🎵 Đang phát')
         .setDescription(`[${song.name}](${song.permalink || song.url})`)
         .addFields(
             { name: '👤 Nghệ sĩ', value: song.user?.name || 'Unknown', inline: true },
             { name: '⏱️ Thời lượng', value: song.durationRaw || 'N/A', inline: true },
-            { name: '🔊 Volume', value: `${(serverQueue.volume || 0.5) * 100}%`, inline: true },
+            { name: '🔊 Volume', value: `${volPercent}%`, inline: true },
             { name: '🎨 Filter', value: serverQueue.filter || 'normal', inline: true },
             { name: '🔁 Loop', value: serverQueue.loop ? 'Bật' : 'Tắt', inline: true },
             { name: '🔄 Autoplay', value: serverQueue.autoplay ? 'Bật' : 'Tắt', inline: true }
         )
         .setThumbnail(song.thumbnail?.url || null);
-
-    return embed;
 }
 
-function joinAndPlay(message, voiceChannel) {
-    const serverQueue = queues.get(message.guild.id);
+function setupConnectionAndPlayer(guildId, serverQueue, connection) {
+    // Gắn listener connection 1 lần
+    connection.on(VoiceConnectionStatus.Disconnected, async () => {
+        try {
+            await Promise.race([
+                entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
+                entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
+            ]);
+        } catch {
+            if (queues.get(guildId) === serverQueue) {
+                console.log(`🔌 Mất kết nối voice ở guild ${guildId}, dọn queue.`);
+                cleanupQueue(guildId);
+            }
+        }
+    });
+
+    connection.on(VoiceConnectionStatus.Destroyed, () => {
+        if (queues.get(guildId) === serverQueue && !serverQueue.destroyed) {
+            cleanupQueue(guildId);
+        }
+    });
+
+    // Tạo player + gắn listener duy nhất 1 lần
+    const player = createAudioPlayer({
+        behaviors: {
+            noSubscriber: NoSubscriberBehavior.Pause,
+        },
+    });
+
+    connection.subscribe(player);
+    serverQueue.player = player;
+
+    player.on(AudioPlayerStatus.Playing, () => {
+        if (queues.get(guildId) !== serverQueue) return;
+        serverQueue.isPlaying = true;
+        serverQueue.consecutiveErrors = 0;
+    });
+
+    player.on(AudioPlayerStatus.Idle, () => {
+        if (queues.get(guildId) !== serverQueue || serverQueue.destroyed) return;
+        serverQueue.isPlaying = false;
+        destroyActiveAudio(serverQueue);
+
+        if (serverQueue.replayCurrent) {
+            serverQueue.replayCurrent = false;
+            playSong(guildId);
+            return;
+        }
+
+        if (serverQueue.hadError) {
+            serverQueue.hadError = false;
+            serverQueue.songs.shift();
+
+            if (serverQueue.consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+                serverQueue.textChannel
+                    ?.send(`⚠️ Lỗi liên tiếp ${MAX_CONSECUTIVE_ERRORS} lần, tạm dừng để tránh lặp vô hạn.`)
+                    .catch(() => {});
+                cleanupQueue(guildId);
+                return;
+            }
+
+            setTimeout(() => {
+                if (queues.get(guildId) === serverQueue && !serverQueue.destroyed) {
+                    playSong(guildId);
+                }
+            }, 1_000);
+            return;
+        }
+
+        if (serverQueue.songs.length > 0) {
+            if (serverQueue.skipOnce) {
+                serverQueue.skipOnce = false;
+                serverQueue.songs.shift();
+            } else if (serverQueue.loop) {
+                const currentSong = serverQueue.songs.shift();
+                serverQueue.songs.push(currentSong);
+            } else {
+                serverQueue.songs.shift();
+            }
+        }
+
+        playSong(guildId);
+    });
+
+    player.on('error', (error) => {
+        if (queues.get(guildId) !== serverQueue || serverQueue.destroyed) return;
+        console.error('❌ Player error:', error.message);
+        serverQueue.isPlaying = false;
+        destroyActiveAudio(serverQueue);
+
+        const failedSong = serverQueue.songs[0];
+        serverQueue.textChannel
+            ?.send(`❌ Lỗi phát: \`${failedSong?.name || 'Unknown'}\``)
+            .catch(() => {});
+
+        // Không shift() và không gọi playSong() ở đây — để Idle xử lý tránh double-shift
+        serverQueue.hadError = true;
+        serverQueue.consecutiveErrors++;
+    });
+}
+
+async function joinAndPlay(message, voiceChannel) {
+    const guildId = message.guild.id;
+    const serverQueue = queues.get(guildId);
+    if (!serverQueue) return;
 
     try {
-        serverQueue.connection = joinVoiceChannel({
+        const connection = joinVoiceChannel({
             channelId: voiceChannel.id,
-            guildId: message.guild.id,
+            guildId,
             adapterCreator: message.guild.voiceAdapterCreator,
+            selfDeaf: true,
         });
-        playSong(message.guild.id);
+
+        serverQueue.connection = connection;
+        setupConnectionAndPlayer(guildId, serverQueue, connection);
+
+        await entersState(connection, VoiceConnectionStatus.Ready, 15_000);
+        playSong(guildId);
     } catch (error) {
-        console.error('Lỗi kết nối:', error);
-        queues.delete(message.guild.id);
-        message.reply('❌ Không thể kết nối vào kênh thoại!');
+        console.error('❌ Lỗi kết nối voice:', error.message);
+        cleanupQueue(guildId);
+        await message.reply('❌ Không thể kết nối vào kênh thoại!').catch(() => {});
     }
 }
 
-// ============ HÀM LẤY STREAM SOUNDCLOUD ============
-const isSoundCloudWebUrl = (u) => typeof u === 'string' && /^https?:\/\/((m|www)\.)?soundcloud\.com\//.test(u);
+// ============ HÀM LẤY STREAM SOUNDCLOUD (ĐÃ TỐI ƯU) ============
+const isSoundCloudWebUrl = (u) =>
+    typeof u === 'string' && /^https?:\/\/((m|www)\.)?soundcloud\.com\//.test(u);
+
+function attachStreamErrorHandler(stream, label) {
+    if (stream && typeof stream.on === 'function') {
+        stream.on('error', (err) => {
+            console.warn(`⚠️ [${label}] Stream error: ${err.message}`);
+        });
+    }
+    return stream;
+}
+
+async function tryScdlDownload(url, songName) {
+    let clientId = SC_CLIENT_ID || (await refreshSoundCloudClientId());
+    if (!clientId) {
+        throw new Error('Không có SoundCloud client_id hợp lệ');
+    }
+
+    try {
+        console.log(`🎵 [scdl] Thử stream: ${url}`);
+        const stream = await scdl.download(url, clientId);
+        if (stream) {
+            console.log(`✅ [scdl] Stream thành công: ${songName}`);
+            return { stream: attachStreamErrorHandler(stream, 'scdl'), type: StreamType.Arbitrary };
+        }
+    } catch (err) {
+        console.log(`❌ [scdl] Lỗi stream ${url}: ${err.message}`);
+        if (isLikelyClientIdError(err)) {
+            const newId = await refreshSoundCloudClientId(true);
+            if (newId && newId !== clientId) {
+                console.log('🔄 [scdl] Thử lại với client_id mới...');
+                const retryStream = await scdl.download(url, newId);
+                if (retryStream) {
+                    console.log(`✅ [scdl] Stream thành công sau khi refresh: ${songName}`);
+                    return {
+                        stream: attachStreamErrorHandler(retryStream, 'scdl-retry'),
+                        type: StreamType.Arbitrary,
+                    };
+                }
+            }
+        }
+        throw err;
+    }
+    return null;
+}
 
 async function getSoundCloudStream(song, serverQueue) {
-    const urlsToTry = [];
-    if (song.permalink && isSoundCloudWebUrl(song.permalink)) {
-        urlsToTry.push(song.permalink);
-    }
-    if (song.url && isSoundCloudWebUrl(song.url) && !urlsToTry.includes(song.url)) {
-        urlsToTry.push(song.url);
-    }
+    const urlsToTry = [...new Set(
+        [song.permalink, song.url].filter(isSoundCloudWebUrl)
+    )];
 
-    // 1. Thử scdl với các URL soundcloud.com hợp lệ
+    // 1. Thử scdl với URL web hợp lệ
     for (const url of urlsToTry) {
         try {
-            const clientId = SC_CLIENT_ID || await refreshSoundCloudClientId();
-            console.log(`🎵 [scdl] Thử stream: ${url}`);
-            const stream = await scdl.download(url, clientId);
-            if (stream) {
-                console.log(`✅ [scdl] Stream thành công: ${song.name}`);
-                return { stream, type: 0 };
+            const res = await tryScdlDownload(url, song.name);
+            if (res) return res;
+        } catch {
+            // Đã log trong tryScdlDownload, thử phương án kế tiếp
+        }
+    }
+
+    // 2. Thử play-dl trực tiếp trước khi search lại (nhanh và nhẹ hơn)
+    const fallbackUrls = [...new Set([...urlsToTry, song.url].filter(Boolean))];
+    for (const url of fallbackUrls) {
+        try {
+            console.log(`🎵 [play-dl] Thử stream: ${url}`);
+            const st = await play.stream(url, { discordPlayerCompatibility: true });
+            if (st?.stream) {
+                console.log(`✅ [play-dl] Stream thành công: ${song.name}`);
+                return {
+                    stream: attachStreamErrorHandler(st.stream, 'play-dl'),
+                    type: st.type || StreamType.Arbitrary,
+                };
             }
         } catch (err) {
-            console.log(`❌ [scdl] Lỗi stream ${url}: ${err.message}`);
-            // Nếu lỗi do client_id hết hạn thì refresh và thử lại 1 lần
-            try {
-                const newId = await refreshSoundCloudClientId();
-                if (newId) {
-                    console.log(`🔄 [scdl] Thử lại với client_id mới...`);
-                    const stream = await scdl.download(url, newId);
-                    if (stream) {
-                        console.log(`✅ [scdl] Stream thành công sau khi refresh: ${song.name}`);
-                        return { stream, type: 0 };
-                    }
-                }
-            } catch (e2) {
-                console.log(`❌ [scdl] Vẫn lỗi sau refresh: ${e2.message}`);
+            console.log(`❌ [play-dl] Lỗi stream ${url}: ${err.message}`);
+            if (isLikelyClientIdError(err)) {
+                await refreshSoundCloudClientId(true);
             }
         }
     }
 
-    // 2. Nếu URL là API URL hoặc chưa có URL web chuẩn -> tìm lại bài hát để lấy permalink
+    // 3. Nếu URL là API URL hoặc track gốc chết -> tìm lại permalink khác
     try {
-        console.log(`🔍 Tìm lại permalink cho: "${song.name}"`);
+        console.log(`🔍 Tìm lại bài tương tự cho: "${song.name}"`);
         const searchQuery = `${song.name} ${song.user?.name || ''}`.trim();
         const searchResults = await play.search(searchQuery, {
             source: { soundcloud: 'tracks' },
-            limit: 5
+            limit: 5,
         });
 
-        if (searchResults && searchResults.length > 0) {
-            for (const result of searchResults) {
-                const candidateUrl = result.permalink || result.url;
-                if (isSoundCloudWebUrl(candidateUrl)) {
-                    try {
-                        const clientId = SC_CLIENT_ID || await refreshSoundCloudClientId();
-                        console.log(`🎵 [scdl] Thử stream bài tìm lại: ${result.name}`);
-                        const stream = await scdl.download(candidateUrl, clientId);
-                        if (stream) {
-                            if (serverQueue && serverQueue.songs) {
-                                serverQueue.songs[0] = result;
-                            }
-                            console.log(`✅ [scdl] Stream thành công bài tìm lại: ${result.name}`);
-                            return { stream, type: 0 };
-                        }
-                    } catch (e) {
-                        console.log(`❌ [scdl] Lỗi bài tìm lại ${result.name}: ${e.message}`);
+        for (const result of searchResults || []) {
+            const candidateUrl = result.permalink || result.url;
+            if (!isSoundCloudWebUrl(candidateUrl)) continue;
+            if (urlsToTry.includes(candidateUrl)) continue;
+
+            try {
+                const res = await tryScdlDownload(candidateUrl, result.name);
+                if (res) {
+                    if (serverQueue?.songs?.[0] === song) {
+                        serverQueue.songs[0] = result;
                     }
+                    return res;
                 }
+            } catch {
+                // Thử candidate tiếp theo
             }
         }
     } catch (e) {
         console.log(`❌ Lỗi tìm lại bài hát: ${e.message}`);
     }
 
-    // 3. Fallback cuối cùng: play.stream
-    for (const url of [...urlsToTry, song.url]) {
-        if (!url) continue;
-        try {
-            console.log(`🎵 [play-dl] Fallback stream: ${url}`);
-            const st = await play.stream(url);
-            if (st && st.stream) {
-                console.log(`✅ [play-dl] Stream thành công: ${song.name}`);
-                return { stream: st.stream, type: st.type || 0 };
-            }
-        } catch (e) {
-            console.log(`❌ [play-dl] Fallback thất bại: ${e.message}`);
-        }
-    }
-
     return null;
+}
+
+// Áp dụng FFmpeg audio filter thật (chỉ spawn ffmpeg khi filter !== 'normal')
+function applyFfmpegFilterIfNeeded(streamData, filterName, serverQueue) {
+    const filterExpr = filters[filterName];
+    if (!filterExpr) return streamData;
+
+    const ffmpeg = spawn(
+        resolvedFfmpegPath,
+        [
+            '-hide_banner',
+            '-loglevel', 'error',
+            '-i', 'pipe:0',
+            '-af', filterExpr,
+            '-f', 's16le',
+            '-ar', '48000',
+            '-ac', '2',
+            'pipe:1',
+        ],
+        { stdio: ['pipe', 'pipe', 'pipe'] }
+    );
+
+    ffmpeg.on('error', (err) => {
+        console.error('❌ FFmpeg error:', err.message);
+    });
+    ffmpeg.stderr?.on('data', (chunk) => {
+        console.warn('⚠️ FFmpeg stderr:', chunk.toString().trim());
+    });
+    ffmpeg.stdin?.on('error', () => {
+        // Bỏ qua EPIPE khi dừng/skip bài
+    });
+
+    streamData.stream.on('error', () => {
+        try { ffmpeg.kill('SIGKILL'); } catch {}
+    });
+
+    streamData.stream.pipe(ffmpeg.stdin);
+    serverQueue.currentFfmpeg = ffmpeg;
+
+    return {
+        stream: attachStreamErrorHandler(ffmpeg.stdout, 'ffmpeg-out'),
+        type: StreamType.Raw,
+    };
+}
+
+async function pickAutoplayTrack(guildId) {
+    const guildHistory = history.get(guildId) || [];
+    const lastSong = guildHistory[guildHistory.length - 1];
+    if (!lastSong?.name) return null;
+
+    const recentUrls = new Set(guildHistory.slice(-15).map((h) => h.url));
+    const related = await play.search(lastSong.name, {
+        source: { soundcloud: 'tracks' },
+        limit: 8,
+    });
+
+    if (!related || related.length === 0) return null;
+
+    const candidates = related.filter((t) => {
+        const url = t.permalink || t.url;
+        return url && !recentUrls.has(url);
+    });
+
+    const pool = candidates.length > 0 ? candidates : related;
+    return pool[Math.floor(Math.random() * pool.length)];
 }
 
 async function playSong(guildId) {
     const serverQueue = queues.get(guildId);
-    if (!serverQueue) return;
+    if (!serverQueue || serverQueue.destroyed) return;
 
-    // Autoplay logic
-    if (serverQueue.songs.length === 0) {
-        if (serverQueue.autoplay) {
-            try {
-                const guildHistory = history.get(guildId) || [];
-                const lastSong = guildHistory[guildHistory.length - 1];
+    const myToken = ++serverQueue.playToken;
+    clearIdleTimer(serverQueue);
+    serverQueue.isLoading = true;
 
-                if (lastSong) {
-                    const related = await play.search(lastSong.name, {
-                        source: { soundcloud: "tracks" },
-                        limit: 5
-                    });
+    const isStale = () =>
+        serverQueue.destroyed ||
+        queues.get(guildId) !== serverQueue ||
+        serverQueue.playToken !== myToken;
 
-                    if (related && related.length > 1) {
-                        const randomIndex = Math.floor(Math.random() * (related.length - 1)) + 1;
-                        serverQueue.songs.push(related[randomIndex]);
-                        serverQueue.textChannel.send(`🔄 Autoplay: Đã thêm **${related[randomIndex].name}**`).catch(() => {});
+    try {
+        // Queue trống -> kiểm tra Autoplay
+        if (serverQueue.songs.length === 0) {
+            if (serverQueue.autoplay && serverQueue.consecutiveErrors < MAX_CONSECUTIVE_ERRORS) {
+                try {
+                    const nextTrack = await pickAutoplayTrack(guildId);
+                    if (isStale()) return;
+
+                    if (nextTrack) {
+                        serverQueue.songs.push(nextTrack);
+                        serverQueue.textChannel
+                            ?.send(`🔄 Autoplay: Đã thêm **${nextTrack.name}**`)
+                            .catch(() => {});
                     }
+                } catch (e) {
+                    console.error('❌ Lỗi autoplay:', e.message);
                 }
-            } catch (e) {
-                console.error('Lỗi autoplay:', e);
+            }
+
+            if (serverQueue.songs.length === 0) {
+                serverQueue.isLoading = false;
+                serverQueue.isPlaying = false;
+                serverQueue.idleTimer = setTimeout(() => {
+                    const currentQueue = queues.get(guildId);
+                    if (currentQueue === serverQueue && currentQueue.songs.length === 0) {
+                        console.log(`⏰ Hết thời gian chờ ở guild ${guildId}, rời kênh.`);
+                        cleanupQueue(guildId);
+                    }
+                }, IDLE_DISCONNECT_MS);
+                return;
             }
         }
 
-        if (serverQueue.songs.length === 0) {
-            setTimeout(() => {
-                if (serverQueue.connection && serverQueue.songs.length === 0) {
-                    serverQueue.connection.destroy();
-                    queues.delete(guildId);
-                }
-            }, 60000);
+        const song = serverQueue.songs[0];
+        if (!song) {
+            serverQueue.isLoading = false;
             return;
         }
-    }
 
-    const song = serverQueue.songs[0];
-
-    const embed = new EmbedBuilder()
-        .setColor('#FF0000')
-        .setTitle('▶️ Đang phát')
-        .setDescription(`[${song.name}](${song.permalink || song.url})`)
-        .addFields(
-            { name: '👤 Nghệ sĩ', value: song.user?.name || 'Unknown', inline: true },
-            { name: '⏱️', value: song.durationRaw || 'N/A', inline: true }
-        );
-
-    try {
-        const loadingMsg = await serverQueue.textChannel.send('🔄 Đang tải nhạc...').catch(() => null);
-
-        const streamData = await getSoundCloudStream(song, serverQueue);
+        const loadingMsg = await serverQueue.textChannel?.send('🔄 Đang tải nhạc...').catch(() => null);
+        const rawStreamData = await getSoundCloudStream(song, serverQueue);
 
         if (loadingMsg) await loadingMsg.delete().catch(() => {});
 
-        if (!streamData || !streamData.stream) {
+        // Kiểm tra lại xem queue có bị !stop / !skip / đổi bài trong lúc chờ await không
+        if (isStale()) {
+            try {
+                if (rawStreamData?.stream && !rawStreamData.stream.destroyed) {
+                    rawStreamData.stream.destroy();
+                }
+            } catch {}
+            return;
+        }
+
+        if (!rawStreamData?.stream) {
             console.error(`❌ Không stream được bài: ${song.name} | URL: ${song.permalink || song.url}`);
             throw new Error('Không thể stream bài hát này. Bài hát có thể đã bị xóa hoặc không khả dụng.');
         }
 
-        serverQueue.resource = createAudioResource(streamData.stream, {
-            inputType: streamData.type || 0,
-            inlineVolume: true          // ← quan trọng
+        destroyActiveAudio(serverQueue);
+        serverQueue.currentStream = rawStreamData.stream;
+
+        const finalStreamData = applyFfmpegFilterIfNeeded(rawStreamData, serverQueue.filter, serverQueue);
+
+        const resource = createAudioResource(finalStreamData.stream, {
+            inputType: finalStreamData.type,
+            inlineVolume: true,
         });
 
-        if (!serverQueue.resource) {
+        if (!resource) {
             throw new Error('Không thể tạo audio resource');
         }
 
-        if (serverQueue.resource.volume) {
-            serverQueue.resource.volume.setVolume(serverQueue.volume || 0.5);
+        const currentVolume = serverQueue.volume ?? 0.5;
+        if (resource.volume) {
+            resource.volume.setVolume(currentVolume);
         }
 
-        // Chỉ tạo player + gắn listener 1 lần
-        if (!serverQueue.player) {
-            serverQueue.player = createAudioPlayer();
+        serverQueue.resource = resource;
 
-            if (!serverQueue.connection) {
-                throw new Error('Không có kết nối voice channel');
-            }
-
-            serverQueue.connection.subscribe(serverQueue.player);
-
-            // Idle - chỉ gắn 1 lần
-            serverQueue.player.on(AudioPlayerStatus.Idle, () => {
-                if (serverQueue.loop) {
-                    const currentSong = serverQueue.songs.shift();
-                    serverQueue.songs.push(currentSong);
-                } else {
-                    serverQueue.songs.shift();
-                }
-                playSong(guildId);
-            });
-
-            // Error - chỉ gắn 1 lần
-            serverQueue.player.on('error', (error) => {
-                console.error('❌ Player error:', error.message);
-                serverQueue.textChannel.send(`❌ Lỗi phát: \`${serverQueue.songs[0]?.name || 'Unknown'}\``).catch(() => {});
-                serverQueue.songs.shift();
-                playSong(guildId);
-            });
+        if (!serverQueue.player || !serverQueue.connection) {
+            throw new Error('Không có player hoặc kết nối voice channel');
         }
 
-        serverQueue.player.play(serverQueue.resource);
+        // Cập nhật bài hiện tại (có thể đã đổi permalink sau bước tìm lại)
+        const activeSong = serverQueue.songs[0] || song;
 
-        await serverQueue.textChannel.send({ embeds: [embed] });
-        addToHistory(guildId, song);
+        const embed = new EmbedBuilder()
+            .setColor('#FF0000')
+            .setTitle('▶️ Đang phát')
+            .setDescription(`[${activeSong.name}](${activeSong.permalink || activeSong.url})`)
+            .addFields(
+                { name: '👤 Nghệ sĩ', value: activeSong.user?.name || 'Unknown', inline: true },
+                { name: '⏱️ Thời lượng', value: activeSong.durationRaw || 'N/A', inline: true },
+                { name: '🎨 Filter', value: serverQueue.filter || 'normal', inline: true }
+            )
+            .setThumbnail(activeSong.thumbnail?.url || null);
 
+        serverQueue.isLoading = false;
+        serverQueue.player.play(resource);
+
+        await serverQueue.textChannel?.send({ embeds: [embed] }).catch(() => {});
+        addToHistory(guildId, activeSong);
     } catch (error) {
-        console.error('❌ Lỗi playSong:', error.message);
-        serverQueue.textChannel.send(
-            `❌ **Bỏ qua:** \`${song.name}\`\n` +
-            `> 📝 Lý do: ${error.message}\n` +
-            `> 💡 Mẹo: Thử \`!search ${song.name.split(' ').slice(0, 3).join(' ')}\` để tìm bản khác`
-        ).catch(() => {});
+        if (isStale()) return;
 
+        serverQueue.isLoading = false;
+        serverQueue.isPlaying = false;
+        destroyActiveAudio(serverQueue);
+
+        const failedSong = serverQueue.songs[0];
+        console.error('❌ Lỗi playSong:', error.message);
+
+        if (failedSong) {
+            const tip = (failedSong.name || '').split(' ').slice(0, 3).join(' ');
+            serverQueue.textChannel
+                ?.send(
+                    `❌ **Bỏ qua:** \`${failedSong.name}\`\n` +
+                    `> 📝 Lý do: ${error.message}\n` +
+                    `> 💡 Mẹo: Thử \`!search ${tip}\` để tìm bản khác`
+                )
+                .catch(() => {});
+        }
+
+        serverQueue.consecutiveErrors++;
         serverQueue.songs.shift();
-        serverQueue.resource = null;
-        playSong(guildId);
+
+        if (serverQueue.consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+            serverQueue.textChannel
+                ?.send(`⚠️ Lỗi liên tiếp ${MAX_CONSECUTIVE_ERRORS} lần, dừng queue để tránh lặp vô hạn.`)
+                .catch(() => {});
+            cleanupQueue(guildId);
+            return;
+        }
+
+        setTimeout(() => {
+            if (queues.get(guildId) === serverQueue && !serverQueue.destroyed) {
+                playSong(guildId);
+            }
+        }, 1_000);
     }
 }
 
@@ -1278,5 +1742,32 @@ function formatUptime(seconds) {
     return parts.join(' ');
 }
 
-// Đăng nhập
-client.login(DISCORD_TOKEN);
+// ============ CHỐNG CRASH & GRACEFUL SHUTDOWN (RENDER) ============
+process.on('unhandledRejection', (reason) => {
+    console.error('❌ Unhandled Rejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+    console.error('❌ Uncaught Exception:', err);
+});
+
+async function shutdown(signal) {
+    console.log(`🛑 Nhận tín hiệu ${signal}, đang dọn dẹp...`);
+    for (const guildId of [...queues.keys()]) {
+        cleanupQueue(guildId);
+    }
+    server.close(() => {
+        client.destroy();
+        process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 5_000).unref();
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+
+// ============ KHỞI ĐỘNG ============
+(async () => {
+    await refreshSoundCloudClientId(true);
+    await client.login(DISCORD_TOKEN);
+})();
