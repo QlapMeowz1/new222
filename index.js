@@ -13,6 +13,7 @@ const {
     ApplicationCommandType,
     InteractionContextType,
     ApplicationIntegrationType,
+    MessageFlags,
 } = require('discord.js');
 const {
     joinVoiceChannel,
@@ -29,6 +30,7 @@ const fs = require('fs');
 const path = require('path');
 const express = require('express');
 const { spawn } = require('child_process');
+const { randomUUID } = require('node:crypto');
 const scdl = require('soundcloud-downloader').default;
 
 // ============ FFMPEG STATIC (CHO RENDER) ============
@@ -341,10 +343,21 @@ async function handleMusicSlashCommand(interaction) {
 
     const args = interaction.options.data.map(option => String(option.value));
     try {
-        await interaction.deferReply();
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const reply = async payload => {
+            const options = typeof payload === 'string' ? { content: payload } : payload;
+            const firstReply = !interaction.replied;
+            const response = firstReply
+                ? await interaction.editReply(options)
+                : await interaction.followUp({ ...options, flags: MessageFlags.Ephemeral });
+            return {
+                edit: update => firstReply ? interaction.editReply(update) : interaction.webhook.editMessage(response.id, update),
+                awaitMessageComponent: options => response.awaitMessageComponent(options),
+            };
+        };
         await runMusicCommand({
             guild, channel, member, client, author: user,
-            reply: payload => interaction.replied ? interaction.followUp(payload) : interaction.editReply(payload),
+            reply, privateReply: reply,
         }, commandName, args);
     } catch (error) {
         console.error(`❌ Lỗi lệnh /${commandName}:`, error);
@@ -358,7 +371,7 @@ client.on('interactionCreate', async (interaction) => {
     if (interaction.isChatInputCommand()) return handleMusicSlashCommand(interaction);
     if (!interaction.isButton()) return;
 
-    const { customId, guildId, member } = interaction;
+    const [scope, guildId, sessionId, action] = interaction.customId.split(':');
     const controlButtons = new Set([
         'pause_btn',
         'resume_btn',
@@ -371,19 +384,29 @@ client.on('interactionCreate', async (interaction) => {
         'volume_down_btn',
         'volume_up_btn',
     ]);
-    if (!controlButtons.has(customId)) return;
+    if (scope !== 'music') {
+        if (controlButtons.has(interaction.customId)) {
+            await interaction.reply({ content: 'Bảng công khai đã hết hiệu lực. Dùng `/panel` để mở bảng riêng.', flags: MessageFlags.Ephemeral }).catch(() => {});
+        }
+        return;
+    }
+    if (!controlButtons.has(action) || (interaction.guildId && interaction.guildId !== guildId)) return;
 
     try {
         const serverQueue = queues.get(guildId);
-        if (!serverQueue) {
-            return await interaction.reply({ content: '❌ Không có nhạc đang phát!', ephemeral: true });
+        if (!serverQueue || serverQueue.panelSessionId !== sessionId) {
+            return await interaction.reply({ content: '❌ Bảng điều khiển này đã hết hiệu lực.', ephemeral: true });
+        }
+        if (serverQueue.ownerId !== interaction.user.id) {
+            return await interaction.reply({ content: '❌ Chỉ người bắt đầu phiên phát mới có thể dùng bảng này.', ephemeral: true });
         }
 
-        if (customId !== 'queue_btn' && customId !== 'np_btn' && !hasDJMemberPermission(member)) {
+        const member = client.guilds.cache.get(guildId)?.members.cache.get(interaction.user.id);
+        if (!hasDJMemberPermission(member)) {
             return await interaction.reply({ content: '❌ Bạn cần role DJ hoặc quyền Quản lý kênh!', ephemeral: true });
         }
 
-        switch (customId) {
+        switch (action) {
             case 'pause_btn':
                 if (!serverQueue.player) {
                     return await interaction.reply({ content: '❌ Không có bài nào đang phát!', ephemeral: true });
@@ -426,7 +449,7 @@ client.on('interactionCreate', async (interaction) => {
                     return await interaction.reply({ content: '❌ Không có bài nào đang phát!', ephemeral: true });
                 }
                 const currentPercent = Math.round((serverQueue.volume ?? 0.5) * 100);
-                const change = customId === 'volume_up_btn' ? VOLUME_STEP_PERCENT : -VOLUME_STEP_PERCENT;
+                const change = action === 'volume_up_btn' ? VOLUME_STEP_PERCENT : -VOLUME_STEP_PERCENT;
                 const percent = Math.max(0, Math.min(200, currentPercent + change));
                 setQueueVolume(serverQueue, percent);
                 await interaction.reply({ content: `🔊 Âm lượng hiện tại **${percent}%**`, ephemeral: true });
@@ -606,6 +629,28 @@ async function ensureVoicePermissions(message) {
     return voiceChannel;
 }
 
+async function sendPrivateMusicReply(message, payload) {
+    if (message.privateReply) return message.privateReply(payload);
+
+    try {
+        return await message.author.send(payload);
+    } catch {
+        await message.reply('Không gửi được tin nhắn riêng. Hãy dùng lệnh `/play`, `/search` hoặc `/panel` trong kênh này.').catch(() => {});
+        return null;
+    }
+}
+
+function openPrivatePlaybackPanel(serverQueue, message, openPanel) {
+    if (!serverQueue.ownerId) {
+        serverQueue.ownerId = message.author.id;
+        serverQueue.panelSessionId = randomUUID();
+    }
+    if (serverQueue.ownerId !== message.author.id || serverQueue.playbackPanel) return false;
+
+    serverQueue.playbackPanel = openPanel().catch(() => null);
+    return true;
+}
+
 async function startOrAppendTrack(message, voiceChannel, songInfo, openPanel) {
     const serverQueue = getOrCreateQueue(message, voiceChannel);
     clearIdleTimer(serverQueue);
@@ -614,10 +659,7 @@ async function startOrAppendTrack(message, voiceChannel, songInfo, openPanel) {
     serverQueue.songs.push(songInfo);
 
     const position = serverQueue.songs.length;
-    const usesPanel = position === 1 && !serverQueue.playbackPanel;
-    if (usesPanel) {
-        serverQueue.playbackPanel = openPanel().catch(() => null);
-    }
+    const usesPanel = position === 1 && openPrivatePlaybackPanel(serverQueue, message, openPanel);
     if (!serverQueue.connection || serverQueue.connection.state.status === VoiceConnectionStatus.Destroyed) {
         await joinAndPlay(message, voiceChannel);
     } else if (!serverQueue.isPlaying && !serverQueue.isLoading && serverQueue.songs.length === 1) {
@@ -665,6 +707,9 @@ async function playHandler(message, query) {
                 );
 
             await loadingMsg.edit({ content: null, embeds: [embed] });
+            openPrivatePlaybackPanel(serverQueue, message, () => message.privateReply
+                ? Promise.resolve(loadingMsg)
+                : sendPrivateMusicReply(message, { content: '🔄 Đang tải nhạc...' }));
             loadingMsg = null;
 
             if (!serverQueue.connection || serverQueue.connection.state.status === VoiceConnectionStatus.Destroyed) {
@@ -683,7 +728,7 @@ async function playHandler(message, query) {
             }
 
             const { position, usesPanel } = await startOrAppendTrack(message, voiceChannel, songInfo, () =>
-                message.reply({ content: '🔄 Đang tải nhạc...' })
+                sendPrivateMusicReply(message, { content: '🔄 Đang tải nhạc...' })
             );
             if (usesPanel) return;
 
@@ -766,7 +811,8 @@ async function runSearchSelection(message, query, idPrefix, cmdName) {
         )
         .setFooter({ text: `Tìm thấy ${searchResults.length} kết quả | Menu sẽ tự hủy sau 60s` });
 
-    const response = await message.reply({ embeds: [embed], components: [row] });
+    const response = await sendPrivateMusicReply(message, { embeds: [embed], components: [row] });
+    if (!response) return;
 
     const filter = (i) => i.customId === customId && i.user.id === message.author.id;
 
@@ -817,7 +863,7 @@ async function runSearchSelection(message, query, idPrefix, cmdName) {
 
         await interaction.deferUpdate();
         const { position, usesPanel } = await startOrAppendTrack(message, voiceChannel, songInfo, () =>
-            interaction.editReply({ content: '🔄 Đang tải nhạc...', embeds: [], components: [] })
+            response.edit({ content: '🔄 Đang tải nhạc...', embeds: [], components: [] }).then(() => response)
         );
         if (usesPanel) return;
 
@@ -833,7 +879,7 @@ async function runSearchSelection(message, query, idPrefix, cmdName) {
             )
             .setThumbnail(songInfo.thumbnail?.url || null);
 
-        await interaction.editReply({ embeds: [updatedEmbed], components: [] });
+        await response.edit({ embeds: [updatedEmbed], components: [] });
     } catch (error) {
         console.error('❌ Lỗi chọn bài hát:', error.message);
         await response.edit({ content: '❌ Không thể thêm bài đã chọn.', embeds: [], components: [] }).catch(() => {});
@@ -1103,6 +1149,9 @@ async function loadQueueHandler(message, rawName) {
     await loadingMsg.edit({ content: null, embeds: [embed] });
 
     if (serverQueue.songs.length > 0) {
+        openPrivatePlaybackPanel(serverQueue, message, () => message.privateReply
+            ? Promise.resolve(loadingMsg)
+            : sendPrivateMusicReply(message, { content: '🔄 Đang tải nhạc...' }));
         if (!serverQueue.connection || serverQueue.connection.state.status === VoiceConnectionStatus.Destroyed) {
             await joinAndPlay(message, voiceChannel);
         } else if (!serverQueue.isPlaying && !serverQueue.isLoading) {
@@ -1167,44 +1216,36 @@ async function autoplayHandler(message) {
     await message.reply({ embeds: [embed] });
 }
 
-function createPlaybackControls() {
+function createPlaybackControls(serverQueue) {
+    const controlId = action => `music:${serverQueue.guildId}:${serverQueue.panelSessionId}:${action}`;
     const row1 = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('pause_btn').setLabel('⏸️ Tạm dừng').setStyle(ButtonStyle.Primary),
-        new ButtonBuilder().setCustomId('resume_btn').setLabel('▶️ Tiếp tục').setStyle(ButtonStyle.Success),
-        new ButtonBuilder().setCustomId('skip_btn').setLabel('⏭️ Qua bài').setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder().setCustomId('stop_btn').setLabel('⏹️ Dừng').setStyle(ButtonStyle.Danger)
+        new ButtonBuilder().setCustomId(controlId('pause_btn')).setLabel('⏸️ Tạm dừng').setStyle(ButtonStyle.Primary),
+        new ButtonBuilder().setCustomId(controlId('resume_btn')).setLabel('▶️ Tiếp tục').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId(controlId('skip_btn')).setLabel('⏭️ Qua bài').setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId(controlId('stop_btn')).setLabel('⏹️ Dừng').setStyle(ButtonStyle.Danger)
     );
 
     const row2 = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('loop_btn').setLabel('🔁 Lặp bài').setStyle(ButtonStyle.Primary),
-        new ButtonBuilder().setCustomId('shuffle_btn').setLabel('🔀 Trộn bài').setStyle(ButtonStyle.Success),
-        new ButtonBuilder().setCustomId('queue_btn').setLabel('📋 Hàng đợi').setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder().setCustomId('np_btn').setLabel('🎵 Đang phát').setStyle(ButtonStyle.Secondary)
+        new ButtonBuilder().setCustomId(controlId('loop_btn')).setLabel('🔁 Lặp bài').setStyle(ButtonStyle.Primary),
+        new ButtonBuilder().setCustomId(controlId('shuffle_btn')).setLabel('🔀 Trộn bài').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId(controlId('queue_btn')).setLabel('📋 Hàng đợi').setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId(controlId('np_btn')).setLabel('🎵 Đang phát').setStyle(ButtonStyle.Secondary)
     );
     const volumeRow = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('volume_down_btn').setLabel(`🔉 Âm lượng −${VOLUME_STEP_PERCENT}%`).setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder().setCustomId('volume_up_btn').setLabel(`🔊 Âm lượng +${VOLUME_STEP_PERCENT}%`).setStyle(ButtonStyle.Secondary)
+        new ButtonBuilder().setCustomId(controlId('volume_down_btn')).setLabel(`🔉 Âm lượng −${VOLUME_STEP_PERCENT}%`).setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId(controlId('volume_up_btn')).setLabel(`🔊 Âm lượng +${VOLUME_STEP_PERCENT}%`).setStyle(ButtonStyle.Secondary)
     );
     return [row1, row2, volumeRow];
 }
 
 function updatePlaybackPanel(serverQueue, payload) {
-    const channel = serverQueue.textChannel;
-    serverQueue.playbackPanel = Promise.resolve(serverQueue.playbackPanel).then(async panel => {
-        if (serverQueue.destroyed) return panel;
-        if (panel) {
-            try {
-                return await panel.edit(payload);
-            } catch (error) {
-                if (error.code !== 10008) {
-                    console.error('❌ Không cập nhật được bảng phát nhạc:', error.message);
-                    return panel;
-                }
-            }
-        }
-        return channel?.send(payload);
+    if (!serverQueue.playbackPanel) return;
+
+    serverQueue.playbackPanel = serverQueue.playbackPanel.then(async panel => {
+        if (panel && !serverQueue.destroyed) await panel.edit(payload);
+        return panel;
     }).catch(error => {
-        console.error('❌ Không gửi được bảng phát nhạc:', error.message);
+        console.error('❌ Không cập nhật được bảng phát nhạc riêng:', error.message);
         return null;
     });
 }
@@ -1217,6 +1258,13 @@ function finishPlaybackPanel(serverQueue, content) {
 
 async function panelHandler(message) {
     const serverQueue = queues.get(message.guild.id);
+    if (!serverQueue?.ownerId || serverQueue.ownerId !== message.author.id) {
+        return sendPrivateMusicReply(message, {
+            content: serverQueue?.ownerId
+                ? 'Chỉ người bắt đầu phiên phát mới có quyền mở bảng điều khiển.'
+                : 'Dùng `/play` hoặc `!play` để bắt đầu phiên phát và mở bảng điều khiển.',
+        });
+    }
 
     const embed = new EmbedBuilder()
         .setColor('#FF0000')
@@ -1228,7 +1276,9 @@ async function panelHandler(message) {
         embed.addFields({ name: '🎵 Đang phát', value: serverQueue.songs[0].name.slice(0, 1000) });
     }
 
-    await message.reply({ embeds: [embed], components: createPlaybackControls() });
+    finishPlaybackPanel(serverQueue, 'Đã mở bảng điều khiển mới.');
+    serverQueue.playbackPanel = sendPrivateMusicReply(message, { embeds: [embed], components: createPlaybackControls(serverQueue) }).catch(() => null);
+    await serverQueue.playbackPanel;
 }
 
 async function statsHandler(message) {
@@ -1323,6 +1373,8 @@ function getOrCreateQueue(message, voiceChannel) {
             guildId,
             textChannel: message.channel,
             playbackPanel: null,
+            ownerId: null,
+            panelSessionId: null,
             voiceChannel: voiceChannel || message.member.voice.channel,
             connection: null,
             player: null,
@@ -1822,6 +1874,8 @@ async function playSong(guildId) {
                 serverQueue.isLoading = false;
                 serverQueue.isPlaying = false;
                 finishPlaybackPanel(serverQueue, '📭 Hàng đợi đã hết bài.');
+                serverQueue.ownerId = null;
+                serverQueue.panelSessionId = null;
                 serverQueue.idleTimer = setTimeout(() => {
                     const currentQueue = queues.get(guildId);
                     if (currentQueue === serverQueue && currentQueue.songs.length === 0) {
@@ -1899,7 +1953,7 @@ async function playSong(guildId) {
         serverQueue.isPlaying = true;
         serverQueue.player.play(resource);
 
-        updatePlaybackPanel(serverQueue, { content: null, embeds: [embed], components: createPlaybackControls() });
+        updatePlaybackPanel(serverQueue, { content: null, embeds: [embed], components: createPlaybackControls(serverQueue) });
         addToHistory(guildId, activeSong);
     } catch (error) {
         if (isStale()) return;
@@ -1926,6 +1980,8 @@ async function playSong(guildId) {
         serverQueue.songs.shift();
         if (serverQueue.songs.length === 0 && !serverQueue.autoplay) {
             serverQueue.playbackPanel = null;
+            serverQueue.ownerId = null;
+            serverQueue.panelSessionId = null;
         }
 
         if (serverQueue.consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
