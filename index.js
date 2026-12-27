@@ -77,6 +77,7 @@ const VOICE_NOTIFY_CHANNEL_ID = process.env.VOICE_NOTIFY_CHANNEL_ID;
 const MUTED_VOICE_CHANNEL_ID = '1515374689831223459';
 const MIC_MUTE_EXEMPT_USER_ID = '929588158029504572';
 const MIC_MUTE_LIMIT_MS = 15 * 60_000;
+const VOLUME_STEP_PERCENT = 10;
 const IDLE_DISCONNECT_MS = 60_000;
 const MAX_CONSECUTIVE_ERRORS = 5;
 const VOICE_COOLDOWN_MS = 5_000;
@@ -367,6 +368,8 @@ client.on('interactionCreate', async (interaction) => {
         'shuffle_btn',
         'queue_btn',
         'np_btn',
+        'volume_down_btn',
+        'volume_up_btn',
     ]);
     if (!controlButtons.has(customId)) return;
 
@@ -416,6 +419,19 @@ client.on('interactionCreate', async (interaction) => {
                 cleanupQueue(guildId);
                 await interaction.reply({ content: '⏹️ Đã dừng!', ephemeral: true });
                 break;
+
+            case 'volume_down_btn':
+            case 'volume_up_btn': {
+                if (!serverQueue.player) {
+                    return await interaction.reply({ content: '❌ Không có bài nào đang phát!', ephemeral: true });
+                }
+                const currentPercent = Math.round((serverQueue.volume ?? 0.5) * 100);
+                const change = customId === 'volume_up_btn' ? VOLUME_STEP_PERCENT : -VOLUME_STEP_PERCENT;
+                const percent = Math.max(0, Math.min(200, currentPercent + change));
+                setQueueVolume(serverQueue, percent);
+                await interaction.reply({ content: `🔊 Âm lượng hiện tại **${percent}%**`, ephemeral: true });
+                break;
+            }
 
             case 'loop_btn':
                 serverQueue.loop = !serverQueue.loop;
@@ -892,6 +908,11 @@ async function loopHandler(message) {
     await message.reply({ embeds: [embed] });
 }
 
+function setQueueVolume(serverQueue, percent) {
+    serverQueue.volume = percent / 100;
+    serverQueue.resource?.volume?.setVolume(serverQueue.volume);
+}
+
 async function volumeHandler(message, volStr) {
     const serverQueue = queues.get(message.guild.id);
     if (!serverQueue?.player) return message.reply('❌ Không có bài nào đang phát!');
@@ -901,11 +922,7 @@ async function volumeHandler(message, volStr) {
         return message.reply('❌ Vui lòng nhập âm lượng từ 0-200!');
     }
 
-    serverQueue.volume = volume / 100;
-
-    if (serverQueue.resource?.volume?.setVolume) {
-        serverQueue.resource.volume.setVolume(serverQueue.volume);
-    }
+    setQueueVolume(serverQueue, volume);
 
     const filled = Math.floor(volume / 10);
     const embed = new EmbedBuilder()
@@ -1139,7 +1156,11 @@ function createPlaybackControls() {
         new ButtonBuilder().setCustomId('queue_btn').setLabel('📋 Hàng đợi').setStyle(ButtonStyle.Secondary),
         new ButtonBuilder().setCustomId('np_btn').setLabel('🎵 Đang phát').setStyle(ButtonStyle.Secondary)
     );
-    return [row1, row2];
+    const volumeRow = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('volume_down_btn').setLabel(`🔉 Âm lượng −${VOLUME_STEP_PERCENT}%`).setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId('volume_up_btn').setLabel(`🔊 Âm lượng +${VOLUME_STEP_PERCENT}%`).setStyle(ButtonStyle.Secondary)
+    );
+    return [row1, row2, volumeRow];
 }
 
 async function panelHandler(message) {
