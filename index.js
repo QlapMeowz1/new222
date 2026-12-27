@@ -69,6 +69,9 @@ const PREFIX = '!';
 const DJ_ROLE_NAME = 'DJ';
 const DATA_PATH = path.resolve('./data');
 const VOICE_NOTIFY_CHANNEL_ID = process.env.VOICE_NOTIFY_CHANNEL_ID;
+const MUTED_VOICE_CHANNEL_ID = '1515374689831223459';
+const MIC_MUTE_EXEMPT_USER_ID = '929588158029504572';
+const MIC_MUTE_LIMIT_MS = 15 * 60_000;
 const IDLE_DISCONNECT_MS = 60_000;
 const MAX_CONSECUTIVE_ERRORS = 5;
 const VOICE_COOLDOWN_MS = 5_000;
@@ -170,7 +173,52 @@ const filters = {
 client.once('ready', () => {
     console.log(`✅ Bot đã sẵn sàng! Đã đăng nhập với tên: ${client.user.tag}`);
     console.log(`✅ Bot đang hoạt động trên ${client.guilds.cache.size} server(s)`);
+
+    for (const guild of client.guilds.cache.values()) {
+        for (const state of guild.voiceStates.cache.values()) {
+            updateMicMuteTimer(state);
+        }
+    }
 });
+
+const micMuteTimers = new Map();
+
+function shouldTrackMicMute(state) {
+    return state?.selfMute && state.channelId && state.channelId !== MUTED_VOICE_CHANNEL_ID &&
+        state.id !== MIC_MUTE_EXEMPT_USER_ID && state.member && !state.member.user.bot;
+}
+
+function updateMicMuteTimer(state) {
+    const { guild, id } = state;
+    if (!guild.channels.cache.get(MUTED_VOICE_CHANNEL_ID)?.isVoiceBased()) return;
+
+    const pending = micMuteTimers.get(id);
+    if (!shouldTrackMicMute(state)) {
+        clearTimeout(pending);
+        micMuteTimers.delete(id);
+        return;
+    }
+    if (pending) return;
+
+    const timer = setTimeout(async () => {
+        if (micMuteTimers.get(id) !== timer) return;
+
+        try {
+            const current = guild.voiceStates.cache.get(id);
+            const destination = guild.channels.cache.get(MUTED_VOICE_CHANNEL_ID);
+            if (shouldTrackMicMute(current) && destination?.isVoiceBased()) {
+                await current.setChannel(destination, 'Tắt mic liên tục trong 15 phút');
+            }
+        } catch (error) {
+            console.error(`❌ Không chuyển được user ${id} sang kênh tắt mic:`, error.message);
+        } finally {
+            if (micMuteTimers.get(id) === timer) micMuteTimers.delete(id);
+        }
+    }, MIC_MUTE_LIMIT_MS);
+
+    micMuteTimers.set(id, timer);
+    timer.unref();
+}
 
 // ============ NHẮC BẬT MIC KHI VÀO VOICE (CÓ DỌN COOLDOWN CHỐNG LEAK) ============
 const voiceNotifyCooldown = new Map();
@@ -203,8 +251,10 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
             return;
         }
 
+        updateMicMuteTimer(newState);
+
         const member = newState.member;
-        if (!member || member.user.bot) return;
+        if (!member || member.user.bot || member.id === MIC_MUTE_EXEMPT_USER_ID) return;
 
         const changedChannel = oldState.channelId !== newState.channelId;
         const joinedOrMoved = changedChannel && newState.channelId !== null;
