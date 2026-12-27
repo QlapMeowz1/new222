@@ -606,7 +606,7 @@ async function ensureVoicePermissions(message) {
     return voiceChannel;
 }
 
-async function startOrAppendTrack(message, voiceChannel, songInfo) {
+async function startOrAppendTrack(message, voiceChannel, songInfo, openPanel) {
     const serverQueue = getOrCreateQueue(message, voiceChannel);
     clearIdleTimer(serverQueue);
     serverQueue.textChannel = message.channel;
@@ -614,12 +614,16 @@ async function startOrAppendTrack(message, voiceChannel, songInfo) {
     serverQueue.songs.push(songInfo);
 
     const position = serverQueue.songs.length;
+    const usesPanel = position === 1 && !serverQueue.playbackPanel;
+    if (usesPanel) {
+        serverQueue.playbackPanel = openPanel().catch(() => null);
+    }
     if (!serverQueue.connection || serverQueue.connection.state.status === VoiceConnectionStatus.Destroyed) {
         await joinAndPlay(message, voiceChannel);
     } else if (!serverQueue.isPlaying && !serverQueue.isLoading && serverQueue.songs.length === 1) {
         playSong(message.guild.id);
     }
-    return { serverQueue, position };
+    return { position, usesPanel };
 }
 
 async function playHandler(message, query) {
@@ -678,7 +682,10 @@ async function playHandler(message, query) {
                 return message.reply('❌ Không lấy được thông tin bài hát từ link này!');
             }
 
-            const { position } = await startOrAppendTrack(message, voiceChannel, songInfo);
+            const { position, usesPanel } = await startOrAppendTrack(message, voiceChannel, songInfo, () =>
+                message.reply({ content: '🔄 Đang tải nhạc...' })
+            );
+            if (usesPanel) return;
 
             const embed = new EmbedBuilder()
                 .setColor('#00FF00')
@@ -809,7 +816,10 @@ async function runSearchSelection(message, query, idPrefix, cmdName) {
         }
 
         await interaction.deferUpdate();
-        const { position } = await startOrAppendTrack(message, voiceChannel, songInfo);
+        const { position, usesPanel } = await startOrAppendTrack(message, voiceChannel, songInfo, () =>
+            interaction.editReply({ content: '🔄 Đang tải nhạc...', embeds: [], components: [] })
+        );
+        if (usesPanel) return;
 
         const updatedEmbed = new EmbedBuilder()
             .setColor('#00FF00')
@@ -1178,6 +1188,33 @@ function createPlaybackControls() {
     return [row1, row2, volumeRow];
 }
 
+function updatePlaybackPanel(serverQueue, payload) {
+    const channel = serverQueue.textChannel;
+    serverQueue.playbackPanel = Promise.resolve(serverQueue.playbackPanel).then(async panel => {
+        if (serverQueue.destroyed) return panel;
+        if (panel) {
+            try {
+                return await panel.edit(payload);
+            } catch (error) {
+                if (error.code !== 10008) {
+                    console.error('❌ Không cập nhật được bảng phát nhạc:', error.message);
+                    return panel;
+                }
+            }
+        }
+        return channel?.send(payload);
+    }).catch(error => {
+        console.error('❌ Không gửi được bảng phát nhạc:', error.message);
+        return null;
+    });
+}
+
+function finishPlaybackPanel(serverQueue, content) {
+    const pendingPanel = serverQueue.playbackPanel;
+    serverQueue.playbackPanel = null;
+    return pendingPanel?.then(panel => panel?.edit({ content, embeds: [], components: [] })).catch(() => {});
+}
+
 async function panelHandler(message) {
     const serverQueue = queues.get(message.guild.id);
 
@@ -1285,6 +1322,7 @@ function getOrCreateQueue(message, voiceChannel) {
         queues.set(guildId, {
             guildId,
             textChannel: message.channel,
+            playbackPanel: null,
             voiceChannel: voiceChannel || message.member.voice.channel,
             connection: null,
             player: null,
@@ -1339,11 +1377,12 @@ function destroyActiveAudio(serverQueue) {
     serverQueue.resource = null;
 }
 
-function cleanupQueue(guildId) {
+function cleanupQueue(guildId, panelStatus = '⏹️ Đã dừng phát nhạc.') {
     const serverQueue = queues.get(guildId);
     if (!serverQueue) return;
 
     serverQueue.destroyed = true;
+    finishPlaybackPanel(serverQueue, panelStatus);
     serverQueue.playToken++;
     serverQueue.songs = [];
     clearIdleTimer(serverQueue);
@@ -1554,11 +1593,15 @@ async function joinAndPlay(message, voiceChannel) {
         setupConnectionAndPlayer(guildId, serverQueue, connection);
 
         await entersState(connection, VoiceConnectionStatus.Ready, 15_000);
+        if (queues.get(guildId) !== serverQueue || serverQueue.connection !== connection) return;
         playSong(guildId);
     } catch (error) {
         console.error('❌ Lỗi kết nối voice:', error.message);
-        cleanupQueue(guildId);
-        await message.reply('❌ Không thể kết nối vào kênh thoại!').catch(() => {});
+        if (queues.get(guildId) !== serverQueue) return;
+        const errorText = '❌ Không thể kết nối vào kênh thoại!';
+        const hasPanel = Boolean(serverQueue.playbackPanel);
+        cleanupQueue(guildId, errorText);
+        if (!hasPanel) await message.reply(errorText).catch(() => {});
     }
 }
 
@@ -1745,7 +1788,7 @@ async function pickAutoplayTrack(guildId) {
 
 async function playSong(guildId) {
     const serverQueue = queues.get(guildId);
-    if (!serverQueue || serverQueue.destroyed) return;
+    if (!serverQueue || serverQueue.destroyed || serverQueue.isLoading || serverQueue.isPlaying) return;
 
     const myToken = ++serverQueue.playToken;
     clearIdleTimer(serverQueue);
@@ -1778,6 +1821,7 @@ async function playSong(guildId) {
             if (serverQueue.songs.length === 0) {
                 serverQueue.isLoading = false;
                 serverQueue.isPlaying = false;
+                finishPlaybackPanel(serverQueue, '📭 Hàng đợi đã hết bài.');
                 serverQueue.idleTimer = setTimeout(() => {
                     const currentQueue = queues.get(guildId);
                     if (currentQueue === serverQueue && currentQueue.songs.length === 0) {
@@ -1795,10 +1839,7 @@ async function playSong(guildId) {
             return;
         }
 
-        const loadingMsg = await serverQueue.textChannel?.send('🔄 Đang tải nhạc...').catch(() => null);
         const rawStreamData = await getSoundCloudStream(song, serverQueue);
-
-        if (loadingMsg) await loadingMsg.delete().catch(() => {});
 
         // Kiểm tra lại xem queue có bị !stop / !skip / đổi bài trong lúc chờ await không
         if (isStale()) {
@@ -1855,9 +1896,10 @@ async function playSong(guildId) {
             .setThumbnail(activeSong.thumbnail?.url || null);
 
         serverQueue.isLoading = false;
+        serverQueue.isPlaying = true;
         serverQueue.player.play(resource);
 
-        await serverQueue.textChannel?.send({ embeds: [embed], components: createPlaybackControls() }).catch(() => {});
+        updatePlaybackPanel(serverQueue, { content: null, embeds: [embed], components: createPlaybackControls() });
         addToHistory(guildId, activeSong);
     } catch (error) {
         if (isStale()) return;
@@ -1871,17 +1913,20 @@ async function playSong(guildId) {
 
         if (failedSong) {
             const tip = (failedSong.name || '').split(' ').slice(0, 3).join(' ');
-            serverQueue.textChannel
-                ?.send(
-                    `❌ **Bỏ qua:** \`${failedSong.name}\`\n` +
+            updatePlaybackPanel(serverQueue, {
+                content: `❌ **Bỏ qua:** \`${failedSong.name}\`\n` +
                     `> 📝 Lý do: ${error.message}\n` +
-                    `> 💡 Mẹo: Thử \`!search ${tip}\` để tìm bản khác`
-                )
-                .catch(() => {});
+                    `> 💡 Mẹo: Thử \`!search ${tip}\` để tìm bản khác`,
+                embeds: [],
+                components: [],
+            });
         }
 
         serverQueue.consecutiveErrors++;
         serverQueue.songs.shift();
+        if (serverQueue.songs.length === 0 && !serverQueue.autoplay) {
+            serverQueue.playbackPanel = null;
+        }
 
         if (serverQueue.consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
             serverQueue.textChannel
