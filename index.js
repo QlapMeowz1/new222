@@ -623,15 +623,21 @@ async function startOrAppendTrack(message, voiceChannel, songInfo) {
 }
 
 async function playHandler(message, query) {
+    const soundCloudPath = isSoundCloudWebUrl(query) ? new URL(query).pathname : null;
+    if (soundCloudPath === '/discover' || soundCloudPath?.startsWith('/discover/')) {
+        return message.reply('❌ Bot chưa hỗ trợ link SoundCloud Discover cá nhân hóa. Hãy gửi link chia sẻ của từng bài hoặc thêm các bài vào một playlist công khai rồi gửi link playlist đó.');
+    }
+
     const voiceChannel = await ensureVoicePermissions(message);
     if (!voiceChannel) return;
 
     await ensureSoundCloudReady();
 
+    let loadingMsg;
     try {
         // Playlist
-        if (isSoundCloudWebUrl(query) && query.includes('/sets/')) {
-            const loadingMsg = await message.reply('🔄 Đang tải playlist...');
+        if (/^\/[^/]+\/sets\/[^/]+/.test(soundCloudPath ?? '')) {
+            loadingMsg = await message.reply('🔄 Đang tải playlist...');
             const playlist = await play.soundcloud(query);
             const tracks = await playlist.all_tracks();
 
@@ -655,6 +661,7 @@ async function playHandler(message, query) {
                 );
 
             await loadingMsg.edit({ content: null, embeds: [embed] });
+            loadingMsg = null;
 
             if (!serverQueue.connection || serverQueue.connection.state.status === VoiceConnectionStatus.Destroyed) {
                 await joinAndPlay(message, voiceChannel);
@@ -665,7 +672,7 @@ async function playHandler(message, query) {
         }
 
         // Link SoundCloud trực tiếp
-        if (isSoundCloudWebUrl(query) && !query.includes('/sets/')) {
+        if (soundCloudPath) {
             const songInfo = await play.soundcloud(query);
             if (!songInfo) {
                 return message.reply('❌ Không lấy được thông tin bài hát từ link này!');
@@ -692,7 +699,15 @@ async function playHandler(message, query) {
         await runSearchSelection(message, query, 'select_song', 'play');
     } catch (error) {
         console.error('Lỗi playHandler:', error);
-        await message.reply('❌ Lỗi: ' + error.message).catch(() => {});
+        const notFound = error.statusCode === 404 || error.message === 'Got 404 from the request';
+        const errorText = notFound
+            ? '❌ Không tìm thấy bài hát hoặc playlist trên SoundCloud. Hãy kiểm tra lại link chia sẻ và quyền truy cập.'
+            : '❌ Lỗi: ' + error.message;
+        if (loadingMsg) {
+            await loadingMsg.edit(errorText).catch(() => {});
+        } else {
+            await message.reply(errorText).catch(() => {});
+        }
     }
 }
 
