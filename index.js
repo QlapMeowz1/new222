@@ -79,6 +79,7 @@ const VOICE_NOTIFY_CHANNEL_ID = process.env.VOICE_NOTIFY_CHANNEL_ID;
 const MUTED_VOICE_CHANNEL_ID = '1515374689831223459';
 const MIC_MUTE_EXEMPT_USER_ID = '929588158029504572';
 const MIC_MUTE_LIMIT_MS = 15 * 60_000;
+const MIC_MUTE_RETRY_MS = 60_000;
 const VOLUME_STEP_PERCENT = 10;
 const IDLE_DISCONNECT_MS = 60_000;
 const MAX_CONSECUTIVE_ERRORS = 5;
@@ -182,10 +183,11 @@ client.once(Events.ClientReady, () => {
     console.log(`✅ Bot đã sẵn sàng! Đã đăng nhập với tên: ${client.user.tag}`);
     console.log(`✅ Bot đang hoạt động trên ${client.guilds.cache.size} server(s)`);
 
-    for (const guild of client.guilds.cache.values()) {
-        for (const state of guild.voiceStates.cache.values()) {
-            updateMicMuteTimer(state);
-        }
+    const destination = client.channels.cache.get(MUTED_VOICE_CHANNEL_ID);
+    if (destination?.isVoiceBased()) {
+        scanMutedVoiceStates(destination.guild);
+    } else {
+        console.warn(`⚠️ Không tìm thấy kênh thoại ${MUTED_VOICE_CHANNEL_ID}. Kiểm tra ID và quyền Xem kênh của bot.`);
     }
 
     registerMusicCommands().catch(error => console.error('❌ Lỗi đăng ký lệnh nhạc:', error.message));
@@ -193,40 +195,75 @@ client.once(Events.ClientReady, () => {
 
 const micMuteTimers = new Map();
 
+function scanMutedVoiceStates(guild) {
+    const destination = guild.channels.cache.get(MUTED_VOICE_CHANNEL_ID);
+    if (!destination?.isVoiceBased()) return;
+
+    const permissions = destination.permissionsFor(client.user);
+    if (!permissions?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect])) {
+        console.warn(`⚠️ Bot cần quyền Xem kênh và Kết nối tại kênh ${destination.id}.`);
+    }
+    console.log(`🎙️ Theo dõi tự tắt mic 15 phút tại server ${guild.id}, kênh đích ${destination.id}.`);
+    for (const state of guild.voiceStates.cache.values()) updateMicMuteTimer(state);
+}
+
+client.on(Events.GuildAvailable, guild => {
+    if (client.isReady()) scanMutedVoiceStates(guild);
+});
+
 function shouldTrackMicMute(state) {
     return state?.selfMute && state.channelId && state.channelId !== MUTED_VOICE_CHANNEL_ID &&
-        state.id !== MIC_MUTE_EXEMPT_USER_ID && state.member && !state.member.user.bot;
+        state.id !== MIC_MUTE_EXEMPT_USER_ID && state.id !== client.user?.id && !state.member?.user.bot;
 }
 
 function updateMicMuteTimer(state) {
     const { guild, id } = state;
-    if (!guild.channels.cache.get(MUTED_VOICE_CHANNEL_ID)?.isVoiceBased()) return;
-
-    const pending = micMuteTimers.get(id);
+    const key = `${guild.id}:${id}`;
+    const pending = micMuteTimers.get(key);
     if (!shouldTrackMicMute(state)) {
         clearTimeout(pending);
-        micMuteTimers.delete(id);
+        micMuteTimers.delete(key);
         return;
     }
-    if (pending) return;
+    if (pending || !guild.channels.cache.get(MUTED_VOICE_CHANNEL_ID)?.isVoiceBased()) return;
 
+    scheduleMutedVoiceMove(guild, id, key, MIC_MUTE_LIMIT_MS);
+}
+
+function scheduleMutedVoiceMove(guild, id, key, delay) {
     const timer = setTimeout(async () => {
-        if (micMuteTimers.get(id) !== timer) return;
+        if (micMuteTimers.get(key) !== timer) return;
 
         try {
-            const current = guild.voiceStates.cache.get(id);
-            const destination = guild.channels.cache.get(MUTED_VOICE_CHANNEL_ID);
-            if (shouldTrackMicMute(current) && destination?.isVoiceBased()) {
-                await current.setChannel(destination, 'Tắt mic liên tục trong 15 phút');
-            }
-        } catch (error) {
-            console.error(`❌ Không chuyển được user ${id} sang kênh tắt mic:`, error.message);
-        } finally {
-            if (micMuteTimers.get(id) === timer) micMuteTimers.delete(id);
-        }
-    }, MIC_MUTE_LIMIT_MS);
+            const snapshot = guild.voiceStates.cache.get(id);
+            if (!shouldTrackMicMute(snapshot)) return;
 
-    micMuteTimers.set(id, timer);
+            const member = snapshot.member ?? await guild.members.fetch(id);
+            const current = guild.voiceStates.cache.get(id);
+            if (micMuteTimers.get(key) !== timer || member.user.bot || !shouldTrackMicMute(current)) return;
+
+            const destination = guild.channels.cache.get(MUTED_VOICE_CHANNEL_ID);
+            if (!destination?.isVoiceBased()) {
+                console.warn(`⚠️ Không tìm thấy kênh thoại đích ${MUTED_VOICE_CHANNEL_ID} tại server ${guild.id}.`);
+                return;
+            }
+            const sourceChannelId = current.channelId;
+            await current.setChannel(destination, 'Tắt mic liên tục trong 15 phút');
+            console.log(`🎙️ Đã chuyển user ${id} từ kênh ${sourceChannelId} sang ${destination.id} do tắt mic quá 15 phút.`);
+        } catch (error) {
+            if (micMuteTimers.get(key) !== timer || !shouldTrackMicMute(guild.voiceStates.cache.get(id))) return;
+
+            console.error(`❌ Không chuyển được user ${id} sang kênh ${MUTED_VOICE_CHANNEL_ID}:`, error.message);
+            if (error.code === 50001 || error.code === 50013) {
+                console.warn('⚠️ Kiểm tra quyền Di chuyển thành viên ở kênh nguồn và quyền Xem kênh, Kết nối ở kênh đích của bot.');
+            }
+            scheduleMutedVoiceMove(guild, id, key, MIC_MUTE_RETRY_MS);
+        } finally {
+            if (micMuteTimers.get(key) === timer) micMuteTimers.delete(key);
+        }
+    }, delay);
+
+    micMuteTimers.set(key, timer);
     timer.unref();
 }
 
