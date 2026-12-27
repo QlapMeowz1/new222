@@ -1,6 +1,7 @@
 require('dotenv').config();
 const {
     Client,
+    Events,
     GatewayIntentBits,
     EmbedBuilder,
     ActionRowBuilder,
@@ -8,6 +9,10 @@ const {
     ButtonStyle,
     StringSelectMenuBuilder,
     PermissionFlagsBits,
+    ApplicationCommandOptionType,
+    ApplicationCommandType,
+    InteractionContextType,
+    ApplicationIntegrationType,
 } = require('discord.js');
 const {
     joinVoiceChannel,
@@ -170,7 +175,7 @@ const filters = {
 };
 
 // ============ BOT READY ============
-client.once('ready', () => {
+client.once(Events.ClientReady, () => {
     console.log(`✅ Bot đã sẵn sàng! Đã đăng nhập với tên: ${client.user.tag}`);
     console.log(`✅ Bot đang hoạt động trên ${client.guilds.cache.size} server(s)`);
 
@@ -179,6 +184,8 @@ client.once('ready', () => {
             updateMicMuteTimer(state);
         }
     }
+
+    registerMusicCommands().catch(error => console.error('❌ Lỗi đăng ký lệnh nhạc:', error.message));
 });
 
 const micMuteTimers = new Map();
@@ -281,7 +288,73 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
 });
 
 // ============ XỬ LÝ INTERACTION ĐIỀU KHIỂN ============
+const musicCommands = [
+    ['play', 'Phát nhạc từ tên bài hoặc link SoundCloud', { name: 'bai', description: 'Tên bài hát hoặc link SoundCloud', type: ApplicationCommandOptionType.String, required: true }],
+    ['search', 'Tìm bài hát trên SoundCloud', { name: 'tu-khoa', description: 'Tên bài hát hoặc nghệ sĩ', type: ApplicationCommandOptionType.String, required: true }],
+    ['queue', 'Xem hàng đợi'],
+    ['nowplaying', 'Xem bài đang phát'],
+    ['pause', 'Tạm dừng nhạc'],
+    ['resume', 'Tiếp tục phát nhạc'],
+    ['skip', 'Chuyển sang bài tiếp theo'],
+    ['remove', 'Xóa một bài sắp phát', { name: 'vi-tri', description: 'Vị trí trong hàng đợi, tính từ 1', type: ApplicationCommandOptionType.Integer, minValue: 1, required: true }],
+    ['shuffle', 'Trộn các bài sắp phát'],
+    ['loop', 'Bật hoặc tắt lặp bài'],
+    ['volume', 'Chỉnh âm lượng', { name: 'muc', description: 'Âm lượng từ 0 đến 200 phần trăm', type: ApplicationCommandOptionType.Integer, minValue: 0, maxValue: 200, required: true }],
+    ['stop', 'Dừng nhạc và rời kênh thoại'],
+    ['filter', 'Chọn hiệu ứng âm thanh', {
+        name: 'hieu-ung', description: 'Chọn normal để tắt hiệu ứng', type: ApplicationCommandOptionType.String,
+        choices: Object.keys(filters).map(name => ({ name, value: name })),
+    }],
+    ['save', 'Lưu hàng đợi', { name: 'ten', description: 'Tên để lưu hàng đợi', type: ApplicationCommandOptionType.String, required: true }],
+    ['load', 'Tải hàng đợi đã lưu', { name: 'ten', description: 'Tên hàng đợi đã lưu', type: ApplicationCommandOptionType.String, required: true }],
+    ['saved', 'Xem các hàng đợi đã lưu'],
+    ['history', 'Xem lịch sử phát nhạc'],
+    ['autoplay', 'Bật hoặc tắt tự động phát'],
+    ['panel', 'Mở bảng điều khiển nhạc'],
+    ['stats', 'Xem trạng thái trình phát'],
+    ['help', 'Xem hướng dẫn lệnh nhạc'],
+].map(([name, description, option]) => ({
+    name,
+    description,
+    type: ApplicationCommandType.ChatInput,
+    contexts: [InteractionContextType.Guild],
+    integrationTypes: [ApplicationIntegrationType.GuildInstall],
+    options: option ? [option] : [],
+}));
+const musicCommandNames = new Set(musicCommands.map(command => command.name));
+
+async function registerMusicCommands() {
+    const manager = client.application.commands;
+    const existing = await manager.fetch();
+
+    for (const command of musicCommands) {
+        const current = existing.find(entry => entry.type === command.type && entry.name === command.name);
+        if (!current?.equals(command, true)) await manager.create(command);
+    }
+    console.log(`✅ Đã đồng bộ ${musicCommands.length} lệnh nhạc /`);
+}
+
+async function handleMusicSlashCommand(interaction) {
+    const { commandName, guild, channel, member, user, client } = interaction;
+    if (!interaction.inCachedGuild() || !musicCommandNames.has(commandName)) return;
+
+    const args = interaction.options.data.map(option => String(option.value));
+    try {
+        await interaction.deferReply();
+        await runMusicCommand({
+            guild, channel, member, client, author: user,
+            reply: payload => interaction.replied ? interaction.followUp(payload) : interaction.editReply(payload),
+        }, commandName, args);
+    } catch (error) {
+        console.error(`❌ Lỗi lệnh /${commandName}:`, error);
+        if (interaction.deferred && !interaction.replied) {
+            await interaction.editReply('❌ Không thể xử lý lệnh nhạc.').catch(() => {});
+        }
+    }
+}
+
 client.on('interactionCreate', async (interaction) => {
+    if (interaction.isChatInputCommand()) return handleMusicSlashCommand(interaction);
     if (!interaction.isButton()) return;
 
     const { customId, guildId, member } = interaction;
@@ -303,7 +376,7 @@ client.on('interactionCreate', async (interaction) => {
             return await interaction.reply({ content: '❌ Không có nhạc đang phát!', ephemeral: true });
         }
 
-        if (!hasDJMemberPermission(member)) {
+        if (customId !== 'queue_btn' && customId !== 'np_btn' && !hasDJMemberPermission(member)) {
             return await interaction.reply({ content: '❌ Bạn cần role DJ hoặc quyền Quản lý kênh!', ephemeral: true });
         }
 
@@ -397,9 +470,11 @@ client.on('messageCreate', async (message) => {
     if (!message.content.startsWith(PREFIX)) return;
 
     const args = message.content.slice(PREFIX.length).trim().split(/ +/);
-    const command = args.shift()?.toLowerCase();
-    if (!command) return;
+    const command = args.shift()?.toLowerCase() || 'panel';
+    await runMusicCommand(message, command, args);
+});
 
+async function runMusicCommand(message, command, args) {
     if (DJ_COMMANDS.has(command) && !hasDJPermission(message)) {
         return message.reply('❌ Bạn cần role **DJ** hoặc quyền **Quản lý kênh** để dùng lệnh này!').catch(() => {});
     }
@@ -472,6 +547,7 @@ client.on('messageCreate', async (message) => {
                 await autoplayHandler(message);
                 break;
             case 'panel':
+            case 'menu':
                 await panelHandler(message);
                 break;
             case 'stats':
@@ -482,10 +558,10 @@ client.on('messageCreate', async (message) => {
                 break;
         }
     } catch (error) {
-        console.error(`❌ Lỗi lệnh !${command}:`, error);
+        console.error(`❌ Lỗi lệnh nhạc ${command}:`, error);
         await message.reply(`❌ Có lỗi xảy ra: ${error.message}`).catch(() => {});
     }
-});
+}
 
 // ============ CÁC HÀM HANDLER ============
 
@@ -656,8 +732,19 @@ async function runSearchSelection(message, query, idPrefix, cmdName) {
 
     const filter = (i) => i.customId === customId && i.user.id === message.author.id;
 
+    const interaction = await response.awaitMessageComponent({ filter, time: 60_000 }).catch(() => null);
+    if (!interaction) {
+        const timeoutEmbed = new EmbedBuilder()
+            .setColor('#FF0000')
+            .setTitle('⏰ Hết thời gian chọn')
+            .setDescription('Bạn đã không chọn bài hát trong 60 giây!')
+            .setFooter({ text: `Dùng /${cmdName} hoặc !${cmdName} để tìm kiếm lại` });
+
+        await response.edit({ embeds: [timeoutEmbed], components: [] }).catch(() => {});
+        return;
+    }
+
     try {
-        const interaction = await response.awaitMessageComponent({ filter, time: 60_000 });
         const selectedIndex = parseInt(interaction.values[0].replace('track_', ''), 10);
         const songInfo = searchResults[selectedIndex];
 
@@ -690,6 +777,7 @@ async function runSearchSelection(message, query, idPrefix, cmdName) {
             });
         }
 
+        await interaction.deferUpdate();
         const { position } = await startOrAppendTrack(message, voiceChannel, songInfo);
 
         const updatedEmbed = new EmbedBuilder()
@@ -704,15 +792,10 @@ async function runSearchSelection(message, query, idPrefix, cmdName) {
             )
             .setThumbnail(songInfo.thumbnail?.url || null);
 
-        await interaction.update({ embeds: [updatedEmbed], components: [] });
-    } catch {
-        const timeoutEmbed = new EmbedBuilder()
-            .setColor('#FF0000')
-            .setTitle('⏰ Hết thời gian chọn')
-            .setDescription('Bạn đã không chọn bài hát trong 60 giây!')
-            .setFooter({ text: `Dùng !${cmdName} <tên> để tìm kiếm lại` });
-
-        await response.edit({ embeds: [timeoutEmbed], components: [] }).catch(() => {});
+        await interaction.editReply({ embeds: [updatedEmbed], components: [] });
+    } catch (error) {
+        console.error('❌ Lỗi chọn bài hát:', error.message);
+        await response.edit({ content: '❌ Không thể thêm bài đã chọn.', embeds: [], components: [] }).catch(() => {});
     }
 }
 
@@ -1042,34 +1125,37 @@ async function autoplayHandler(message) {
     await message.reply({ embeds: [embed] });
 }
 
-async function panelHandler(message) {
-    const serverQueue = queues.get(message.guild.id);
-
+function createPlaybackControls() {
     const row1 = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('pause_btn').setLabel('⏸️ Pause').setStyle(ButtonStyle.Primary),
-        new ButtonBuilder().setCustomId('resume_btn').setLabel('▶️ Resume').setStyle(ButtonStyle.Success),
-        new ButtonBuilder().setCustomId('skip_btn').setLabel('⏭️ Skip').setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder().setCustomId('stop_btn').setLabel('⏹️ Stop').setStyle(ButtonStyle.Danger)
+        new ButtonBuilder().setCustomId('pause_btn').setLabel('⏸️ Tạm dừng').setStyle(ButtonStyle.Primary),
+        new ButtonBuilder().setCustomId('resume_btn').setLabel('▶️ Tiếp tục').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId('skip_btn').setLabel('⏭️ Qua bài').setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId('stop_btn').setLabel('⏹️ Dừng').setStyle(ButtonStyle.Danger)
     );
 
     const row2 = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('loop_btn').setLabel('🔁 Loop').setStyle(ButtonStyle.Primary),
-        new ButtonBuilder().setCustomId('shuffle_btn').setLabel('🔀 Shuffle').setStyle(ButtonStyle.Success),
-        new ButtonBuilder().setCustomId('queue_btn').setLabel('📋 Queue').setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder().setCustomId('np_btn').setLabel('🎵 Now Playing').setStyle(ButtonStyle.Secondary)
+        new ButtonBuilder().setCustomId('loop_btn').setLabel('🔁 Lặp bài').setStyle(ButtonStyle.Primary),
+        new ButtonBuilder().setCustomId('shuffle_btn').setLabel('🔀 Trộn bài').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId('queue_btn').setLabel('📋 Hàng đợi').setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId('np_btn').setLabel('🎵 Đang phát').setStyle(ButtonStyle.Secondary)
     );
+    return [row1, row2];
+}
+
+async function panelHandler(message) {
+    const serverQueue = queues.get(message.guild.id);
 
     const embed = new EmbedBuilder()
         .setColor('#FF0000')
-        .setTitle('🎛️ Music Control Panel')
-        .setDescription('Sử dụng nút bên dưới để điều khiển nhạc')
-        .setFooter({ text: 'Yêu cầu role DJ để sử dụng' });
+        .setTitle('🎛️ Điều khiển nhạc')
+        .setDescription('Dùng `/play` để thêm bài hoặc `/search` để tìm nhạc trên SoundCloud.')
+        .setFooter({ text: 'Thay đổi phát nhạc cần vai trò DJ hoặc quyền Quản lý kênh.' });
 
     if (serverQueue && serverQueue.songs.length > 0) {
         embed.addFields({ name: '🎵 Đang phát', value: serverQueue.songs[0].name.slice(0, 1000) });
     }
 
-    await message.channel.send({ embeds: [embed], components: [row1, row2] });
+    await message.reply({ embeds: [embed], components: createPlaybackControls() });
 }
 
 async function statsHandler(message) {
@@ -1098,7 +1184,7 @@ async function helpHandler(message) {
     const embed = new EmbedBuilder()
         .setColor('#FF0000')
         .setTitle('🎵 MUSIC BOT PRO - HƯỚNG DẪN')
-        .setDescription(`Prefix: \`${PREFIX}\` | Role DJ: \`${DJ_ROLE_NAME}\``)
+        .setDescription(`Gõ \`/\` để xem menu lệnh. Gõ \`!\` hoặc dùng \`/panel\` để mở bảng nút.\nVai trò điều khiển: \`${DJ_ROLE_NAME}\`.`)
         .addFields(
             {
                 name: '📌 PHÁT NHẠC',
@@ -1735,7 +1821,7 @@ async function playSong(guildId) {
         serverQueue.isLoading = false;
         serverQueue.player.play(resource);
 
-        await serverQueue.textChannel?.send({ embeds: [embed] }).catch(() => {});
+        await serverQueue.textChannel?.send({ embeds: [embed], components: createPlaybackControls() }).catch(() => {});
         addToHistory(guildId, activeSong);
     } catch (error) {
         if (isStale()) return;
