@@ -1421,7 +1421,7 @@ function getOrCreateQueue(message, voiceChannel) {
             songs: [],
             volume: 0.5,
             loop: false,
-            autoplay: false,
+            autoplay: true,
             filter: 'normal',
             isPlaying: false,
             isLoading: false,
@@ -1866,13 +1866,13 @@ async function pickAutoplayTrack(guildId) {
 
     if (!related || related.length === 0) return null;
 
-    const candidates = related.filter((t) => {
-        const url = t.permalink || t.url;
-        return url && !recentUrls.has(url);
+    const alternatives = related.filter((track) => {
+        const url = track.permalink || track.url;
+        return url && url !== lastSong.url;
     });
-
-    const pool = candidates.length > 0 ? candidates : related;
-    return pool[Math.floor(Math.random() * pool.length)];
+    const unplayed = alternatives.filter(track => !recentUrls.has(track.permalink || track.url));
+    const pool = unplayed.length > 0 ? unplayed : alternatives;
+    return pool[Math.floor(Math.random() * pool.length)] ?? null;
 }
 
 async function playSong(guildId) {
@@ -1896,11 +1896,8 @@ async function playSong(guildId) {
                     const nextTrack = await pickAutoplayTrack(guildId);
                     if (isStale()) return;
 
-                    if (nextTrack) {
+                    if (nextTrack && serverQueue.autoplay && serverQueue.songs.length === 0) {
                         serverQueue.songs.push(nextTrack);
-                        serverQueue.textChannel
-                            ?.send(`🔄 Autoplay: Đã thêm **${nextTrack.name}**`)
-                            .catch(() => {});
                     }
                 } catch (e) {
                     console.error('❌ Lỗi autoplay:', e.message);
