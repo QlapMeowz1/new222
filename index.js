@@ -1422,6 +1422,7 @@ function getOrCreateQueue(message, voiceChannel) {
             volume: 0.5,
             loop: false,
             autoplay: true,
+            autoplayAttempts: [],
             filter: 'normal',
             isPlaying: false,
             isLoading: false,
@@ -1509,6 +1510,7 @@ function addToHistory(guildId, song) {
     if (last && last.url === url) return;
 
     guildHistory.push({
+        id: song.id,
         name: song.name,
         url,
         user: song.user?.name,
@@ -1741,7 +1743,7 @@ async function tryScdlDownload(url, songName) {
     return null;
 }
 
-async function getSoundCloudStream(song, serverQueue) {
+async function getSoundCloudStream(song, serverQueue, allowReplacement = true) {
     const urlsToTry = [...new Set(
         [song.permalink, song.url].filter(isSoundCloudWebUrl)
     )];
@@ -1776,6 +1778,8 @@ async function getSoundCloudStream(song, serverQueue) {
             }
         }
     }
+
+    if (!allowReplacement) return null;
 
     // 3. Nếu URL là API URL hoặc track gốc chết -> tìm lại permalink khác
     try {
@@ -1853,26 +1857,47 @@ function applyFfmpegFilterIfNeeded(streamData, filterName, serverQueue) {
     };
 }
 
-async function pickAutoplayTrack(guildId) {
+function normalizeAutoplayTitle(title = '') {
+    return title.normalize('NFKD').replace(/\p{M}/gu, '')
+        .toLowerCase().replace(/đ/g, 'd').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+function isSameAutoplayTrack(first, second) {
+    if (first.id != null && second.id != null && String(first.id) === String(second.id)) return true;
+
+    const firstUrl = (first.permalink || first.url)?.split(/[?#]/, 1)[0].replace(/\/$/, '');
+    const secondUrl = (second.permalink || second.url)?.split(/[?#]/, 1)[0].replace(/\/$/, '');
+    if (firstUrl && firstUrl === secondUrl) return true;
+
+    const firstTitle = normalizeAutoplayTitle(first.name);
+    const secondTitle = normalizeAutoplayTitle(second.name);
+    if (!firstTitle || !secondTitle) return false;
+    if (firstTitle === secondTitle) return true;
+
+    const [shorter, longer] = firstTitle.length < secondTitle.length
+        ? [firstTitle, secondTitle] : [secondTitle, firstTitle];
+    return shorter.split(' ').length >= 3 && ` ${longer} `.includes(` ${shorter} `);
+}
+
+async function pickAutoplayTrack(guildId, attempted) {
     const guildHistory = history.get(guildId) || [];
     const lastSong = guildHistory[guildHistory.length - 1];
     if (!lastSong?.name) return null;
 
-    const recentUrls = new Set(guildHistory.slice(-15).map((h) => h.url));
-    const related = await play.search(lastSong.name, {
-        source: { soundcloud: 'tracks' },
-        limit: 8,
-    });
-
-    if (!related || related.length === 0) return null;
-
-    const alternatives = related.filter((track) => {
-        const url = track.permalink || track.url;
-        return url && url !== lastSong.url;
-    });
-    const unplayed = alternatives.filter(track => !recentUrls.has(track.permalink || track.url));
-    const pool = unplayed.length > 0 ? unplayed : alternatives;
-    return pool[Math.floor(Math.random() * pool.length)] ?? null;
+    const recent = guildHistory.slice(-15);
+    const queries = new Set([lastSong.user, lastSong.name].filter(Boolean));
+    let fallback = null;
+    for (const query of queries) {
+        const results = await play.search(query, { source: { soundcloud: 'tracks' }, limit: 12 });
+        const alternatives = (results || []).filter(track =>
+            (track.permalink || track.url) && !isSameAutoplayTrack(track, lastSong) &&
+            !attempted.some(failed => isSameAutoplayTrack(track, failed))
+        );
+        const fresh = alternatives.filter(track => !recent.some(song => isSameAutoplayTrack(track, song)));
+        if (fresh.length > 0) return fresh[Math.floor(Math.random() * fresh.length)];
+        fallback ??= alternatives[0] ?? null;
+    }
+    return fallback;
 }
 
 async function playSong(guildId) {
@@ -1893,11 +1918,12 @@ async function playSong(guildId) {
         if (serverQueue.songs.length === 0) {
             if (serverQueue.autoplay && serverQueue.consecutiveErrors < MAX_CONSECUTIVE_ERRORS) {
                 try {
-                    const nextTrack = await pickAutoplayTrack(guildId);
+                    const nextTrack = await pickAutoplayTrack(guildId, serverQueue.autoplayAttempts);
                     if (isStale()) return;
 
                     if (nextTrack && serverQueue.autoplay && serverQueue.songs.length === 0) {
                         serverQueue.songs.push(nextTrack);
+                        serverQueue.autoplayAttempts.push(nextTrack);
                     }
                 } catch (e) {
                     console.error('❌ Lỗi autoplay:', e.message);
@@ -1907,7 +1933,10 @@ async function playSong(guildId) {
             if (serverQueue.songs.length === 0) {
                 serverQueue.isLoading = false;
                 serverQueue.isPlaying = false;
-                finishPlaybackPanel(serverQueue, '📭 Hàng đợi đã hết bài.');
+                finishPlaybackPanel(serverQueue, serverQueue.autoplay
+                    ? '📭 Hàng đợi đã hết. Autoplay chưa tìm được bài khác phù hợp.'
+                    : '📭 Hàng đợi đã hết bài.');
+                serverQueue.autoplayAttempts.length = 0;
                 serverQueue.ownerId = null;
                 serverQueue.panelSessionId = null;
                 serverQueue.idleTimer = setTimeout(() => {
@@ -1927,7 +1956,7 @@ async function playSong(guildId) {
             return;
         }
 
-        const rawStreamData = await getSoundCloudStream(song, serverQueue);
+        const rawStreamData = await getSoundCloudStream(song, serverQueue, !serverQueue.autoplayAttempts.includes(song));
 
         // Kiểm tra lại xem queue có bị !stop / !skip / đổi bài trong lúc chờ await không
         if (isStale()) {
@@ -1986,6 +2015,7 @@ async function playSong(guildId) {
         serverQueue.isLoading = false;
         serverQueue.isPlaying = true;
         serverQueue.player.play(resource);
+        serverQueue.autoplayAttempts.length = 0;
 
         updatePlaybackPanel(serverQueue, { content: null, embeds: [embed], components: createPlaybackControls(serverQueue) });
         addToHistory(guildId, activeSong);
