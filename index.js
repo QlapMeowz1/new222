@@ -1514,6 +1514,7 @@ function addToHistory(guildId, song) {
         name: song.name,
         url,
         user: song.user?.name,
+        ...getAutoplayStyle(song),
         duration: song.durationRaw,
         playedAt: new Date().toISOString(),
     });
@@ -1862,6 +1863,18 @@ function normalizeAutoplayTitle(title = '') {
         .toLowerCase().replace(/đ/g, 'd').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }
 
+function getAutoplayStyle(track) {
+    const label = [track.name, track.permalink, track.publisher?.artist].filter(Boolean).join(' ');
+    const text = normalizeAutoplayTitle(label);
+    const vinahouse = /\bvina\s?house\b/.test(text);
+    const vietnamese = vinahouse || /[ăđơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/iu.test(label.normalize('NFC')) ||
+        /\b(nhac viet|nhac tre|viet nam|vietnam|viet remix|remix viet|vn remix|remix vn|v pop|vpop|tinh yeu|yeu em|yeu anh|em oi|anh oi|dinh menh|ngay mai|noi buon)\b/.test(text);
+    return {
+        vietnamese,
+        remix: vinahouse || /\bre\s?mix\b/.test(text),
+    };
+}
+
 function isSameAutoplayTrack(first, second) {
     if (first.id != null && second.id != null && String(first.id) === String(second.id)) return true;
 
@@ -1885,14 +1898,21 @@ async function pickAutoplayTrack(guildId, attempted) {
     if (!lastSong?.name) return null;
 
     const recent = guildHistory.slice(-15);
-    const queries = new Set([lastSong.user, lastSong.name].filter(Boolean));
+    const vietnameseRemix = lastSong.vietnamese && lastSong.remix;
+    const queries = vietnameseRemix
+        ? ['nhạc Việt remix', 'Vinahouse', 'Vpop remix', lastSong.user]
+        : [lastSong.user, lastSong.vietnamese ? 'nhạc Việt' : null, lastSong.name];
     let fallback = null;
-    for (const query of queries) {
+    for (const query of new Set(queries.filter(Boolean))) {
         const results = await play.search(query, { source: { soundcloud: 'tracks' }, limit: 12 });
-        const alternatives = (results || []).filter(track =>
-            (track.permalink || track.url) && !isSameAutoplayTrack(track, lastSong) &&
-            !attempted.some(failed => isSameAutoplayTrack(track, failed))
-        );
+        const alternatives = (results || []).filter(track => {
+            if (!(track.permalink || track.url) || isSameAutoplayTrack(track, lastSong) ||
+                attempted.some(failed => isSameAutoplayTrack(track, failed))) return false;
+
+            if (!lastSong.vietnamese) return true;
+            const style = getAutoplayStyle(track);
+            return style.vietnamese && (!vietnameseRemix || style.remix);
+        });
         const fresh = alternatives.filter(track => !recent.some(song => isSameAutoplayTrack(track, song)));
         if (fresh.length > 0) return fresh[Math.floor(Math.random() * fresh.length)];
         fallback ??= alternatives[0] ?? null;
