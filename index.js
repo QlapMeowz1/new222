@@ -61,6 +61,7 @@ app.get('/', (req, res) => res.send('Bot is alive'));
 app.get('/health', (req, res) => {
     res.status(200).json({
         status: 'ok',
+        discordReady: client.isReady(),
         uptime: Math.floor(process.uptime()),
         activeQueues: queues.size,
     });
@@ -2108,14 +2109,14 @@ process.on('uncaughtException', (err) => {
     console.error('❌ Uncaught Exception:', err);
 });
 
-async function shutdown(signal) {
+async function shutdown(signal, exitCode = 0) {
     console.log(`🛑 Nhận tín hiệu ${signal}, đang dọn dẹp...`);
     for (const guildId of [...queues.keys()]) {
         cleanupQueue(guildId);
     }
     server.close(() => {
         client.destroy();
-        process.exit(0);
+        process.exit(exitCode);
     });
     setTimeout(() => process.exit(1), 5_000).unref();
 }
@@ -2124,7 +2125,11 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 
 // ============ KHỞI ĐỘNG ============
-(async () => {
-    await refreshSoundCloudClientId(true);
-    await client.login(DISCORD_TOKEN);
-})();
+client.login(DISCORD_TOKEN).then(() => {
+    refreshSoundCloudClientId(true).catch(error => {
+        console.error('❌ Không khởi tạo được SoundCloud:', error.message);
+    });
+}).catch(error => {
+    console.error('❌ Không đăng nhập được Discord:', error.message);
+    shutdown('Discord login failed', 1);
+});
